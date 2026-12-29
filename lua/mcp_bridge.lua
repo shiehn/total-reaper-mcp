@@ -1,200 +1,510 @@
 -- REAPER MCP Bridge
--- This single bridge supports ALL profiles and includes:
--- - All ReaScript API functions (600+)
--- - All DSL (Domain Specific Language) functions for natural language control
--- Profile selection is handled by the Python MCP server, not this bridge
+-- Single unified bridge supporting ALL profiles:
+-- - Full ReaScript API (with multi-return capture & validated live handle registry)
+-- - High-level DSL & Agentic batch functions (snapshot, batch MIDI, FX inspect, sandboxed Lua)
+-- Profile selection is handled by the Python MCP server, not this bridge.
 
--- One poller only. __startup.lua auto-runs this on launch, and a manual run
--- of the action would start a second defer loop racing on the same request
--- files. Each ReaScript run has its own Lua state, so a global flag cannot
--- see the other loop; the running loop instead stamps a heartbeat into the
--- process-wide ExtState, and a new start backs off while it is fresh.
--- A stopped bridge stops beating, so a restart after a crash is never blocked.
-local HEARTBEAT_SECTION, HEARTBEAT_KEY = "mcp_bridge", "heartbeat"
+local BRIDGE_VERSION = "0.2.0"
+
+-- One poller only, with version/flag-triggered hot-reload.
+-- Each ReaScript run has its own Lua state, so we coordinate through the
+-- process-wide ExtState using a heartbeat and monotonic generation counter.
+local HEARTBEAT_SECTION = "mcp_bridge"
+local HEARTBEAT_KEY = "heartbeat"
+local VERSION_KEY = "version"
+local GENERATION_KEY = "generation"
+local RELOAD_KEY = "reload_requested"
+local STOP_KEY = "stop"
+local DEBUG_KEY = "debug"
+
+local my_generation
 do
+    local now = reaper.time_precise()
     local last = tonumber(reaper.GetExtState(HEARTBEAT_SECTION, HEARTBEAT_KEY))
-    if last and reaper.time_precise() - last < 2.0 then
+    local alive = last and (now - last < 2.0)
+    local running_ver = reaper.GetExtState(HEARTBEAT_SECTION, VERSION_KEY) or ""
+    local reload_req = reaper.GetExtState(HEARTBEAT_SECTION, RELOAD_KEY) == "1"
+    local should_reload = reload_req or (alive and running_ver ~= BRIDGE_VERSION)
+
+    if alive and not should_reload then
         reaper.ShowConsoleMsg("REAPER MCP Bridge already running — ignoring duplicate start\n")
         return
     end
+
+    if should_reload then
+        reaper.SetExtState(HEARTBEAT_SECTION, RELOAD_KEY, "", false)
+    end
+    reaper.SetExtState(HEARTBEAT_SECTION, STOP_KEY, "", false)
+
+    local prev_gen = tonumber(reaper.GetExtState(HEARTBEAT_SECTION, GENERATION_KEY)) or 0
+    my_generation = prev_gen + 1
+    reaper.SetExtState(HEARTBEAT_SECTION, GENERATION_KEY, tostring(my_generation), false)
+    reaper.SetExtState(HEARTBEAT_SECTION, VERSION_KEY, BRIDGE_VERSION, false)
+    reaper.SetExtState(HEARTBEAT_SECTION, HEARTBEAT_KEY, tostring(now), false)
 end
 
+local bridge_start_time = reaper.time_precise()
 local bridge_dir = reaper.GetResourcePath() .. '/Scripts/mcp_bridge_data/'
+
+local function debug_log(msg)
+    if reaper.GetExtState(HEARTBEAT_SECTION, DEBUG_KEY) == "1" then
+        reaper.ShowConsoleMsg(msg)
+    end
+end
 
 -- Create bridge directory if it doesn't exist
 local function ensure_dir()
     reaper.RecursiveCreateDirectory(bridge_dir, 0)
 end
 
--- Simple JSON encoding (minimal implementation)
-local function encode_json(v)
-    if type(v) == "nil" then
-        return "null"
-    elseif type(v) == "boolean" then
-        return tostring(v)
-    elseif type(v) == "number" then
-        return tostring(v)
-    elseif type(v) == "string" then
-        -- IMPORTANT: backslash MUST be escaped first, otherwise the
-        -- subsequent gsubs that introduce \" \n \r will themselves get
-        -- doubled. Tabs and control chars are also added; any unescaped
-        -- backslash in a returned string (e.g. Windows path C:\Users\...)
-        -- previously broke strict JSON parsers on the client side.
-        local s = v:gsub('\\', '\\\\')
-                   :gsub('"',  '\\"')
-                   :gsub('\n', '\\n')
-                   :gsub('\r', '\\r')
-                   :gsub('\t', '\\t')
-        return string.format('"%s"', s)
+-- ============================================================================
+-- JSON ARRAY / NULL MARKERS & VALIDATED LIVE HANDLE REGISTRY
+-- ============================================================================
+
+local JSON_NULL = setmetatable({}, { __tostring = function() return "null" end })
+local ARRAY_MT = { __is_array = true }
+local ARRAY_LEN = setmetatable({}, { __mode = "k" })
+
+local function json_array(t, n)
+    t = t or {}
+    setmetatable(t, ARRAY_MT)
+    if n ~= nil then
+        ARRAY_LEN[t] = n
+    end
+    return t
+end
+
+local MAX_HANDLES = 4096
+local ptr_registry = {}      -- key -> { ptr = userdata, kind = string|nil }
+local ptr_order = {}         -- FIFO keys for bounded eviction
+local ptr_order_head = 1
+local ptr_count = 0
+
+local PTR_KINDS = {
+    "MediaTrack*",
+    "MediaItem*",
+    "MediaItem_Take*",
+    "TrackEnvelope*",
+    "PCM_source*",
+    "AudioAccessor*",
+    "ReaProject*",
+}
+
+local function detect_ptr_kind(ud)
+    if not reaper.ValidatePtr2 then return nil end
+    for _, kind in ipairs(PTR_KINDS) do
+        local ok, valid = pcall(reaper.ValidatePtr2, 0, ud, kind)
+        if ok and valid then
+            return kind
+        end
+    end
+    return nil
+end
+
+local function register_ptr(ud)
+    local key = tostring(ud)
+    local existing = ptr_registry[key]
+    if existing then
+        existing.ptr = ud
+        if not existing.kind then
+            existing.kind = detect_ptr_kind(ud)
+        end
+        return key
+    end
+    if ptr_count >= MAX_HANDLES then
+        local old_key = ptr_order[ptr_order_head]
+        ptr_order[ptr_order_head] = nil
+        ptr_order_head = ptr_order_head + 1
+        if old_key and ptr_registry[old_key] then
+            ptr_registry[old_key] = nil
+            ptr_count = ptr_count - 1
+        end
+    end
+    ptr_registry[key] = { ptr = ud, kind = detect_ptr_kind(ud) }
+    ptr_order[#ptr_order + 1] = key
+    ptr_count = ptr_count + 1
+    return key
+end
+
+local function unregister_ptr_key(key)
+    if key and ptr_registry[key] then
+        ptr_registry[key] = nil
+        ptr_count = math.max(0, ptr_count - 1)
+    end
+end
+
+local function resolve_ptr_key(key)
+    local entry = ptr_registry[key]
+    if not entry then
+        error("Unknown or expired REAPER handle: " .. tostring(key))
+    end
+    if entry.kind and reaper.ValidatePtr2 then
+        local ok, valid = pcall(reaper.ValidatePtr2, 0, entry.ptr, entry.kind)
+        if not (ok and valid) then
+            unregister_ptr_key(key)
+            error("Stale or destroyed REAPER handle (" .. entry.kind .. "): " .. tostring(key))
+        end
+    end
+    return entry.ptr
+end
+
+local function hydrate_value(v)
+    if v == JSON_NULL then
+        return nil
     elseif type(v) == "table" then
-        local parts = {}
-        local is_array = #v > 0
-        if is_array then
-            for i, item in ipairs(v) do
-                table.insert(parts, encode_json(item))
+        if type(v.__ptr) == "string" then
+            return resolve_ptr_key(v.__ptr)
+        end
+        local mt = getmetatable(v)
+        local is_arr = (mt == ARRAY_MT)
+        if is_arr then
+            local n = ARRAY_LEN[v] or #v
+            local out = {}
+            for i = 1, n do
+                out[i] = hydrate_value(v[i])
             end
+            ARRAY_LEN[out] = n
+            setmetatable(out, ARRAY_MT)
+            return out
+        else
+            local out = {}
+            for k, item in pairs(v) do
+                out[k] = hydrate_value(item)
+            end
+            return out
+        end
+    elseif type(v) == "string" and ptr_registry[v] then
+        return resolve_ptr_key(v)
+    end
+    return v
+end
+
+local function hydrate_args(raw_args)
+    if type(raw_args) ~= "table" then
+        return {}, 0
+    end
+    local n = ARRAY_LEN[raw_args]
+    if n == nil then
+        n = #raw_args
+    end
+    local out = {}
+    for i = 1, n do
+        out[i] = hydrate_value(raw_args[i])
+    end
+    return out, n
+end
+
+local function resolve_track(arg)
+    if type(arg) == "userdata" then
+        return arg
+    elseif type(arg) == "number" then
+        if arg == -1 then
+            return reaper.GetMasterTrack(0)
+        end
+        return reaper.GetTrack(0, arg)
+    end
+    return nil
+end
+
+local function resolve_item(arg)
+    if type(arg) == "userdata" then
+        return arg
+    elseif type(arg) == "number" then
+        return reaper.GetMediaItem(0, arg)
+    end
+    return nil
+end
+
+local function resolve_take(arg1, arg2)
+    if type(arg1) == "userdata" then
+        if reaper.ValidatePtr2 and reaper.ValidatePtr2(0, arg1, "MediaItem_Take*") then
+            return arg1
+        end
+        return reaper.GetMediaItemTake(arg1, arg2 or 0)
+    elseif type(arg1) == "number" then
+        local item = reaper.GetMediaItem(0, arg1)
+        if not item then return nil end
+        return reaper.GetMediaItemTake(item, arg2 or 0)
+    end
+    return nil
+end
+
+-- ============================================================================
+-- RFC-8259 JSON ENCODER & RECURSIVE-DESCENT DECODER
+-- ============================================================================
+
+local function escape_json_string(s)
+    local out = s:gsub('\\', '\\\\')
+                 :gsub('"', '\\"')
+                 :gsub('\b', '\\b')
+                 :gsub('\f', '\\f')
+                 :gsub('\n', '\\n')
+                 :gsub('\r', '\\r')
+                 :gsub('\t', '\\t')
+                 :gsub('[%z\1-\31]', function(c)
+                     return string.format('\\u%04x', string.byte(c))
+                 end)
+    return '"' .. out .. '"'
+end
+
+local function is_dense_array(t)
+    if getmetatable(t) == ARRAY_MT then
+        return true, ARRAY_LEN[t] or #t
+    end
+    local count = 0
+    local max_idx = 0
+    for k, _ in pairs(t) do
+        if type(k) ~= "number" or k < 1 or k ~= math.floor(k) then
+            return false, 0
+        end
+        count = count + 1
+        if k > max_idx then max_idx = k end
+    end
+    if count == 0 then
+        return false, 0
+    end
+    if count == max_idx then
+        return true, max_idx
+    end
+    return false, 0
+end
+
+local function encode_json(v, seen)
+    if v == nil or v == JSON_NULL then
+        return "null"
+    end
+    local tv = type(v)
+    if tv == "boolean" then
+        return tostring(v)
+    elseif tv == "number" then
+        if v ~= v or v == math.huge or v == -math.huge then
+            return "null"
+        end
+        return tostring(v)
+    elseif tv == "string" then
+        return escape_json_string(v)
+    elseif tv == "table" then
+        seen = seen or {}
+        if seen[v] then
+            return "null"
+        end
+        seen[v] = true
+        local is_arr, arr_n = is_dense_array(v)
+        local parts = {}
+        if is_arr then
+            for i = 1, arr_n do
+                parts[i] = encode_json(v[i], seen)
+            end
+            seen[v] = nil
             return "[" .. table.concat(parts, ",") .. "]"
         else
             for k, item in pairs(v) do
-                -- Keys also need escaping; previously a key containing
-                -- a quote, backslash, or control char would corrupt
-                -- the output.
-                table.insert(parts, encode_json(tostring(k)) .. ":" .. encode_json(item))
+                parts[#parts + 1] = escape_json_string(tostring(k)) .. ":" .. encode_json(item, seen)
             end
+            seen[v] = nil
             return "{" .. table.concat(parts, ",") .. "}"
         end
-    elseif type(v) == "userdata" then
-        -- Handle userdata (pointers) by converting to a handle ID
-        return encode_json({__ptr = tostring(v)})
+    elseif tv == "userdata" then
+        local key = register_ptr(v)
+        return '{"__ptr":' .. escape_json_string(key) .. '}'
     else
         return "null"
     end
 end
 
--- Better JSON decoding that handles arrays properly
-local function decode_json(str)
-    if not str or str == "" then return nil end
-    
-    -- Remove whitespace
-    str = str:gsub("^%s*(.-)%s*$", "%1")
-    
-    -- Very basic JSON decoder
-    if str == "null" then return nil
-    elseif str == "true" then return true
-    elseif str == "false" then return false
-    elseif tonumber(str) ~= nil then
-        -- tonumber() handles ints, floats, AND scientific notation
-        -- (e.g. "1.5e-3", "2E+4") — the previous regex `%-?%d+%.?%d*`
-        -- did not, breaking automation values and other normalized floats.
-        return tonumber(str)
-    elseif str:match('^"(.*)"$') then
-        -- Unescape string. The order matters: unescape \\ LAST so that
-        -- a literal backslash from "\\\\n" doesn't get mistaken for a
-        -- newline escape. Use a placeholder for double-backslash.
-        local s = str:match('^"(.*)"$')
-        s = s:gsub('\\\\', '\0')          -- protect literal backslash
-              :gsub('\\n', '\n')
-              :gsub('\\r', '\r')
-              :gsub('\\t', '\t')
-              :gsub('\\"', '"')
-              :gsub('\\/', '/')
-              :gsub('\0',  '\\')           -- restore literal backslash
-        return s
-    elseif str:match("^%[.*%]$") then
-        -- Array - improved parsing
-        local arr = {}
-        local content = str:sub(2, -2)
-        if content ~= "" then
-            -- Handle nested structures better
-            local i = 1
-            local pos = 1
-            local depth = 0
-            local start = 1
-            
-            while pos <= #content do
-                local char = content:sub(pos, pos)
-                if char == '[' or char == '{' then
-                    depth = depth + 1
-                elseif char == ']' or char == '}' then
-                    depth = depth - 1
-                elseif char == ',' and depth == 0 then
-                    -- Found a top-level comma
-                    local value = content:sub(start, pos - 1)
-                    arr[i] = decode_json(value:match("^%s*(.-)%s*$"))
-                    i = i + 1
-                    start = pos + 1
-                end
-                pos = pos + 1
-            end
-            
-            -- Don't forget the last element
-            if start <= #content then
-                local value = content:sub(start)
-                arr[i] = decode_json(value:match("^%s*(.-)%s*$"))
-            end
-        end
-        return arr
-    elseif str:match("^{.*}$") then
-        -- Object - improved parsing
-        local obj = {}
-        local content = str:sub(2, -2)
-        
-        -- Better object parsing that handles nested values
-        local pos = 1
-        while pos <= #content do
-            -- Find key
-            local key_start = content:find('"', pos)
-            if not key_start then break end
-            local key_end = content:find('"', key_start + 1)
-            if not key_end then break end
-            local key = content:sub(key_start + 1, key_end - 1)
-            
-            -- Find colon
-            local colon = content:find(':', key_end + 1)
-            if not colon then break end
-            
-            -- Find value (handle nested structures)
-            local value_start = colon + 1
-            while value_start <= #content and content:sub(value_start, value_start):match("%s") do
-                value_start = value_start + 1
-            end
-            
-            local value_end = value_start
-            local depth = 0
-            local in_string = false
-            local escape = false
-            
-            while value_end <= #content do
-                local char = content:sub(value_end, value_end)
-                
-                if escape then
-                    escape = false
-                elseif char == '\\' then
-                    escape = true
-                elseif char == '"' and not escape then
-                    in_string = not in_string
-                elseif not in_string then
-                    if char == '[' or char == '{' then
-                        depth = depth + 1
-                    elseif char == ']' or char == '}' then
-                        depth = depth - 1
-                    elseif (char == ',' or char == '}') and depth == 0 then
-                        break
-                    end
-                end
-                
-                value_end = value_end + 1
-            end
-            
-            local value = content:sub(value_start, value_end - 1)
-            obj[key] = decode_json(value:match("^%s*(.-)%s*$"))
-            
-            pos = value_end + 1
-        end
-        
-        return obj
+local function codepoint_to_utf8(cp)
+    if utf8 and utf8.char then
+        local ok, ch = pcall(utf8.char, cp)
+        if ok then return ch end
     end
-    return nil
+    if cp < 0x80 then
+        return string.char(cp)
+    elseif cp < 0x800 then
+        return string.char(0xC0 + math.floor(cp / 0x40), 0x80 + (cp % 0x40))
+    elseif cp < 0x10000 then
+        return string.char(
+            0xE0 + math.floor(cp / 0x1000),
+            0x80 + (math.floor(cp / 0x40) % 0x40),
+            0x80 + (cp % 0x40)
+        )
+    else
+        return string.char(
+            0xF0 + math.floor(cp / 0x40000),
+            0x80 + (math.floor(cp / 0x1000) % 0x40),
+            0x80 + (math.floor(cp / 0x40) % 0x40),
+            0x80 + (cp % 0x40)
+        )
+    end
+end
+
+local function decode_json(str)
+    if type(str) ~= "string" then return nil end
+    local len = #str
+    local pos = 1
+
+    local function skip_ws()
+        local _, e = str:find("^[ \t\r\n]*", pos)
+        if e then pos = e + 1 end
+    end
+
+    local parse_value
+
+    local function parse_string()
+        pos = pos + 1 -- skip opening "
+        local chunks = {}
+        while pos <= len do
+            local b = str:byte(pos)
+            if b == 34 then -- "
+                pos = pos + 1
+                return table.concat(chunks)
+            elseif b == 92 then -- \
+                local esc = str:sub(pos + 1, pos + 1)
+                if esc == '"' then chunks[#chunks + 1] = '"'; pos = pos + 2
+                elseif esc == '\\' then chunks[#chunks + 1] = '\\'; pos = pos + 2
+                elseif esc == '/' then chunks[#chunks + 1] = '/'; pos = pos + 2
+                elseif esc == 'b' then chunks[#chunks + 1] = '\b'; pos = pos + 2
+                elseif esc == 'f' then chunks[#chunks + 1] = '\f'; pos = pos + 2
+                elseif esc == 'n' then chunks[#chunks + 1] = '\n'; pos = pos + 2
+                elseif esc == 'r' then chunks[#chunks + 1] = '\r'; pos = pos + 2
+                elseif esc == 't' then chunks[#chunks + 1] = '\t'; pos = pos + 2
+                elseif esc == 'u' then
+                    local hex = str:sub(pos + 2, pos + 5)
+                    local cp = tonumber(hex, 16)
+                    if not cp then return nil end
+                    pos = pos + 6
+                    if cp >= 0xD800 and cp <= 0xDBFF and str:sub(pos, pos + 1) == '\\u' then
+                        local low = tonumber(str:sub(pos + 2, pos + 5), 16)
+                        if low and low >= 0xDC00 and low <= 0xDFFF then
+                            cp = 0x10000 + (cp - 0xD800) * 0x400 + (low - 0xDC00)
+                            pos = pos + 6
+                        end
+                    end
+                    chunks[#chunks + 1] = codepoint_to_utf8(cp)
+                else
+                    chunks[#chunks + 1] = esc
+                    pos = pos + 2
+                end
+            else
+                local next_special = str:find('[\\"]', pos)
+                if not next_special then return nil end
+                chunks[#chunks + 1] = str:sub(pos, next_special - 1)
+                pos = next_special
+            end
+        end
+        return nil
+    end
+
+    local function parse_number()
+        local s, e = str:find("^-?%d+%.?%d*[eE]?[+-]?%d*", pos)
+        if not s then return nil end
+        local num = tonumber(str:sub(s, e))
+        pos = e + 1
+        return num
+    end
+
+    local function parse_array()
+        pos = pos + 1 -- skip [
+        local arr = {}
+        local count = 0
+        skip_ws()
+        if str:byte(pos) == 93 then -- ]
+            pos = pos + 1
+            return json_array(arr, 0)
+        end
+        while pos <= len do
+            local val, ok = parse_value()
+            if not ok then return nil end
+            count = count + 1
+            arr[count] = val
+            skip_ws()
+            local ch = str:byte(pos)
+            if ch == 44 then -- ,
+                pos = pos + 1
+                skip_ws()
+            elseif ch == 93 then -- ]
+                pos = pos + 1
+                return json_array(arr, count)
+            else
+                return nil
+            end
+        end
+        return nil
+    end
+
+    local function parse_object()
+        pos = pos + 1 -- skip {
+        local obj = {}
+        skip_ws()
+        if str:byte(pos) == 125 then -- }
+            pos = pos + 1
+            return obj
+        end
+        while pos <= len do
+            if str:byte(pos) ~= 34 then return nil end
+            local key = parse_string()
+            if key == nil then return nil end
+            skip_ws()
+            if str:byte(pos) ~= 58 then return nil end -- :
+            pos = pos + 1
+            skip_ws()
+            local val, ok = parse_value()
+            if not ok then return nil end
+            if val == JSON_NULL then
+                obj[key] = nil
+            else
+                obj[key] = val
+            end
+            skip_ws()
+            local ch = str:byte(pos)
+            if ch == 44 then -- ,
+                pos = pos + 1
+                skip_ws()
+            elseif ch == 125 then -- }
+                pos = pos + 1
+                return obj
+            else
+                return nil
+            end
+        end
+        return nil
+    end
+
+    parse_value = function()
+        skip_ws()
+        local b = str:byte(pos)
+        if not b then return nil, false end
+        if b == 34 then -- "
+            local s = parse_string()
+            return s, s ~= nil
+        elseif b == 91 then -- [
+            local a = parse_array()
+            return a, a ~= nil
+        elseif b == 123 then -- {
+            local o = parse_object()
+            return o, o ~= nil
+        elseif b == 116 and str:sub(pos, pos + 3) == "true" then
+            pos = pos + 4
+            return true, true
+        elseif b == 102 and str:sub(pos, pos + 4) == "false" then
+            pos = pos + 5
+            return false, true
+        elseif b == 110 and str:sub(pos, pos + 3) == "null" then
+            pos = pos + 4
+            return JSON_NULL, true
+        elseif b == 45 or (b >= 48 and b <= 57) then
+            local n = parse_number()
+            return n, n ~= nil
+        else
+            return nil, false
+        end
+    end
+
+    local result, ok = parse_value()
+    if not ok then return nil end
+    skip_ws()
+    if pos <= len then return nil end
+    if result == JSON_NULL then return nil end
+    return result
 end
 
 -- Read file contents
@@ -206,12 +516,24 @@ local function read_file(filepath)
     return content
 end
 
--- Write file contents
+-- Atomic write file contents (temp file -> flush -> rename)
 local function write_file(filepath, content)
-    local file = io.open(filepath, "w")
+    local tmp_path = filepath .. ".tmp"
+    local file = io.open(tmp_path, "w")
     if not file then return false end
     file:write(content)
+    file:flush()
     file:close()
+    os.remove(filepath)
+    local ok = os.rename(tmp_path, filepath)
+    if not ok then
+        os.remove(tmp_path)
+        local direct = io.open(filepath, "w")
+        if not direct then return false end
+        direct:write(content)
+        direct:flush()
+        direct:close()
+    end
     return true
 end
 
@@ -231,7 +553,7 @@ local function delete_file(filepath)
 end
 
 
--- ============================================================================
+-- -- ============================================================================
 -- DSL HELPER FUNCTIONS
 -- ============================================================================
 
@@ -276,7 +598,7 @@ local function GetTrackInfo(track_index)
     end
     
     -- Get FX names
-    local fx_names = {}
+    local fx_names = json_array({})
     local fx_count = reaper.TrackFX_GetCount(track)
     for i = 0, fx_count - 1 do
         local retval, fx_name = reaper.TrackFX_GetFXName(track, i, "")
@@ -289,7 +611,7 @@ local function GetTrackInfo(track_index)
     local retval, notes = reaper.GetSetMediaTrackInfo_String(track, "P_EXT:role", "", false)
     local role = nil
     if notes and notes ~= "" then
-        role = notes
+        role = notes:gsub("^role:", "")
     end
     
     return {
@@ -309,7 +631,7 @@ end
 
 -- Get all tracks with detailed info
 local function GetAllTracksInfo()
-    local tracks = {}
+    local tracks = json_array({})
     local count = reaper.CountTracks(0)
     
     for i = 0, count - 1 do
@@ -326,7 +648,7 @@ end
 
 -- Get/Set track notes (used for storing role)
 local function SetTrackNotes(track_index, notes)
-    local track = reaper.GetTrack(0, track_index)
+    local track = resolve_track(track_index)
     if not track then
         return {ok = false, error = "Track not found"}
     end
@@ -364,7 +686,7 @@ end
 local function BarsToTime(bars, start_pos)
     -- Get tempo at position
     local tempo = reaper.Master_GetTempo()
-    local retval, num, denom = reaper.TimeMap_GetTimeSigAtTime(0, start_pos or 0)
+    local num, denom = reaper.TimeMap_GetTimeSigAtTime(0, start_pos or 0)
     
     -- Calculate duration
     local beats_per_bar = num
@@ -404,7 +726,7 @@ end
 
 -- Get selected items
 local function GetSelectedItems()
-    local items = {}
+    local items = json_array({})
     local count = reaper.CountSelectedMediaItems(0)
     
     for i = 0, count - 1 do
@@ -423,7 +745,7 @@ local function GetSelectedItems()
             
             local take = reaper.GetActiveTake(item)
             local is_midi = take and reaper.TakeIsMIDI(take)
-            local retval, name = reaper.GetTakeName(take or item)
+            local name = take and reaper.GetTakeName(take) or ""
             
             table.insert(items, {
                 index = i,
@@ -441,7 +763,7 @@ end
 
 -- Get all items
 local function GetAllItems()
-    local items = {}
+    local items = json_array({})
     local track_count = reaper.CountTracks(0)
     
     for t = 0, track_count - 1 do
@@ -453,7 +775,7 @@ local function GetAllItems()
             if item then
                 local take = reaper.GetActiveTake(item)
                 local is_midi = take and reaper.TakeIsMIDI(take)
-                local retval, name = reaper.GetTakeName(take or item)
+                local name = take and reaper.GetTakeName(take) or ""
                 
                 table.insert(items, {
                     index = i,
@@ -477,7 +799,7 @@ local function GetTrackItems(track_index)
         return {ok = false, error = "Track not found"}
     end
     
-    local items = {}
+    local items = json_array({})
     local item_count = reaper.CountTrackMediaItems(track)
     
     for i = 0, item_count - 1 do
@@ -485,7 +807,7 @@ local function GetTrackItems(track_index)
         if item then
             local take = reaper.GetActiveTake(item)
             local is_midi = take and reaper.TakeIsMIDI(take)
-            local retval, name = reaper.GetTakeName(take or item)
+            local name = take and reaper.GetTakeName(take) or ""
             
             table.insert(items, {
                 index = i,
@@ -513,7 +835,7 @@ local function CreateMIDIItem(track_index, start_pos, end_pos)
         return {ok = false, error = "Failed to create MIDI item"}
     end
     
-    -- Find item index on track
+    -- Find track-local and project-wide item indices
     local item_index = -1
     for i = 0, reaper.CountTrackMediaItems(track) - 1 do
         if reaper.GetTrackMediaItem(track, i) == item then
@@ -521,8 +843,15 @@ local function CreateMIDIItem(track_index, start_pos, end_pos)
             break
         end
     end
+    local project_item_index = -1
+    for k = 0, reaper.CountMediaItems(0) - 1 do
+        if reaper.GetMediaItem(0, k) == item then
+            project_item_index = k
+            break
+        end
+    end
     
-    return {ok = true, item_index = item_index}
+    return {ok = true, item_index = item_index, project_item_index = project_item_index}
 end
 
 -- Create audio item (empty)
@@ -542,7 +871,7 @@ local function CreateAudioItem(track_index, start_pos, end_pos)
     reaper.SetMediaItemInfo_Value(item, "D_POSITION", start_pos)
     reaper.SetMediaItemInfo_Value(item, "D_LENGTH", end_pos - start_pos)
     
-    -- Find item index on track
+    -- Find track-local and project-wide item indices
     local item_index = -1
     for i = 0, reaper.CountTrackMediaItems(track) - 1 do
         if reaper.GetTrackMediaItem(track, i) == item then
@@ -550,8 +879,15 @@ local function CreateAudioItem(track_index, start_pos, end_pos)
             break
         end
     end
+    local project_item_index = -1
+    for k = 0, reaper.CountMediaItems(0) - 1 do
+        if reaper.GetMediaItem(0, k) == item then
+            project_item_index = k
+            break
+        end
+    end
     
-    return {ok = true, item_index = item_index}
+    return {ok = true, item_index = item_index, project_item_index = project_item_index}
 end
 
 -- Set item loop source
@@ -598,27 +934,71 @@ local function InsertMIDINote(track_index, item_index, pitch, start_ppq, length_
     return {ok = true}
 end
 
--- Quantize item
+-- Quantize MIDI item notes in project quarter-note (musical beat) space
 local function QuantizeItem(track_index, item_index, strength, grid)
-    local track = reaper.GetTrack(0, track_index)
+    local track = resolve_track(track_index)
     if not track then
         return {ok = false, error = "Track not found"}
     end
-    
+
     local item = reaper.GetTrackMediaItem(track, item_index)
     if not item then
         return {ok = false, error = "Item not found"}
     end
-    
+
     local take = reaper.GetActiveTake(item)
     if not take or not reaper.TakeIsMIDI(take) then
         return {ok = false, error = "Not a MIDI take"}
     end
-    
-    -- Note: This is a simplified quantization
-    -- In practice, you'd use MIDI editor actions or more complex logic
-    -- For now, just return success
-    return {ok = true}
+
+    local grid_map = {
+        ["1/1"] = 4.0,
+        ["1/2"] = 2.0,
+        ["1/4"] = 1.0,
+        ["1/8"] = 0.5,
+        ["1/8T"] = 1.0 / 3.0,
+        ["1/16"] = 0.25,
+        ["1/16T"] = 1.0 / 6.0,
+        ["1/32"] = 0.125,
+        ["1/64"] = 0.0625,
+    }
+    local qn_grid = nil
+    if type(grid) == "number" and grid > 0 then
+        qn_grid = grid
+    elseif type(grid) == "string" then
+        qn_grid = grid_map[grid] or tonumber(grid)
+    end
+    if not qn_grid or qn_grid <= 0 then
+        qn_grid = 0.25 -- default 1/16
+    end
+
+    local s = tonumber(strength)
+    if s == nil then s = 1.0 end
+    if s > 1.0 and s <= 100.0 then s = s / 100.0 end
+    s = math.max(0.0, math.min(1.0, s))
+
+    local _, note_count = reaper.MIDI_CountEvts(take)
+    local moved = 0
+    for i = 0, note_count - 1 do
+        local ok_n, sel, muted, startppq, endppq, chan, pitch, vel = reaper.MIDI_GetNote(take, i)
+        if ok_n then
+            local start_qn = reaper.MIDI_GetProjQNFromPPQPos(take, startppq)
+            local end_qn = reaper.MIDI_GetProjQNFromPPQPos(take, endppq)
+            local dur_qn = math.max(end_qn - start_qn, 0.001)
+            local target_qn = math.floor(start_qn / qn_grid + 0.5) * qn_grid
+            local new_start_qn = start_qn + (target_qn - start_qn) * s
+            if math.abs(new_start_qn - start_qn) > 1e-6 then
+                local new_start_ppq = reaper.MIDI_GetPPQPosFromProjQN(take, new_start_qn)
+                local new_end_ppq = reaper.MIDI_GetPPQPosFromProjQN(take, new_start_qn + dur_qn)
+                reaper.MIDI_SetNote(take, i, sel, muted, new_start_ppq, new_end_ppq, chan, pitch, vel, true)
+                moved = moved + 1
+            end
+        end
+    end
+
+    reaper.MIDI_Sort(take)
+    reaper.UpdateItemInProject(item)
+    return {ok = true, notes_total = note_count, notes_moved = moved, grid_qn = qn_grid, strength = s}
 end
 
 -- Track operations
@@ -704,7 +1084,7 @@ local function SetTempo(bpm)
 end
 
 local function GetTimeSignature()
-    local retval, num, denom = reaper.TimeMap_GetTimeSigAtTime(0, reaper.GetCursorPosition())
+    local num, denom = reaper.TimeMap_GetTimeSigAtTime(0, reaper.GetCursorPosition())
     return {ok = true, numerator = num, denominator = denom}
 end
 
@@ -774,14 +1154,14 @@ local function CopyItemsToPosition(track_index, src_start, src_end, dest_start, 
                 reaper.GetSetMediaItemTakeInfo_String(new_take, "P_NAME",
                     reaper.GetTakeName(src_take), true)
 
-                -- Copy all MIDI notes
-                local note_count, cc_count = reaper.MIDI_CountEvts(src_take)
+                -- Copy all MIDI notes (MIDI_CountEvts returns retval, notes, ccs, sysex)
+                local _, note_count, cc_count = reaper.MIDI_CountEvts(src_take)
                 for j = 0, note_count - 1 do
                     local ok2, sel, muted, startppq, endppq, chan, pitch, vel =
                         reaper.MIDI_GetNote(src_take, j)
                     if ok2 then
                         reaper.MIDI_InsertNote(new_take, sel, muted,
-                            startppq, endppq, chan, pitch, vel, false)
+                            startppq, endppq, chan, pitch, vel, true)
                     end
                 end
                 -- Copy all MIDI CCs
@@ -798,11 +1178,1007 @@ local function CopyItemsToPosition(track_index, src_start, src_end, dest_start, 
                 reaper.UpdateItemInProject(new_item)
                 copied = copied + 1
             end
+        else
+            -- Clone audio / empty item via state chunk
+            local ok_chunk, chunk = reaper.GetItemStateChunk(src_item, "", false)
+            if ok_chunk and chunk then
+                local new_item = reaper.AddMediaItemToTrack(track)
+                if new_item then
+                    -- Strip old GUIDs so REAPER generates fresh unique IDs
+                    chunk = chunk:gsub("\nGUID %{.-%}", "")
+                    chunk = chunk:gsub("\nIGUID %{.-%}", "")
+                    reaper.SetItemStateChunk(new_item, chunk, false)
+                    reaper.SetMediaItemInfo_Value(new_item, "D_POSITION", new_pos)
+                    reaper.UpdateItemInProject(new_item)
+                    copied = copied + 1
+                end
+            end
         end
     end
 
     reaper.UpdateArrange()
     return {ok = true, ret = copied}
+end
+
+
+-- ============================================================================
+-- HIGH-LEVERAGE AGENTIC & DIAGNOSTIC FUNCTIONS
+-- ============================================================================
+
+local NOTE_NAMES = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"}
+
+local function pitch_to_name(pitch)
+    local p = math.floor(pitch)
+    local name = NOTE_NAMES[(p % 12) + 1]
+    local oct = math.floor(p / 12) - 1
+    return name .. tostring(oct)
+end
+
+local function parse_pitch(val)
+    if type(val) == "number" then
+        return math.max(0, math.min(127, math.floor(val)))
+    elseif type(val) == "string" then
+        local letter, accidental, oct = val:match("^([A-Ga-g])([#b]?)(-?%d+)$")
+        if letter then
+            local base = {C=0, D=2, E=4, F=5, G=7, A=9, B=11}
+            local n = base[letter:upper()]
+            if accidental == "#" then n = n + 1
+            elseif accidental == "b" then n = n - 1 end
+            local p = (tonumber(oct) + 1) * 12 + n
+            return math.max(0, math.min(127, p))
+        end
+        local num = tonumber(val)
+        if num then
+            return math.max(0, math.min(127, math.floor(num)))
+        end
+    end
+    return 60
+end
+
+local function linear_to_db(vol)
+    if not vol or vol <= 1e-10 then
+        return -150.0
+    end
+    return 20.0 * math.log(vol, 10)
+end
+
+local function BridgePing()
+    return {
+        ok = true,
+        version = BRIDGE_VERSION,
+        generation = my_generation,
+        reaper_version = reaper.GetAppVersion(),
+        uptime_s = reaper.time_precise() - bridge_start_time,
+        handle_count = ptr_count,
+        time_precise = reaper.time_precise(),
+    }
+end
+
+local function GetProjectLength()
+    return {ok = true, ret = reaper.GetProjectLength(0)}
+end
+
+local function GetTrackCount()
+    return {ok = true, ret = reaper.CountTracks(0)}
+end
+
+local function GetTrackByGUID(guid)
+    local count = reaper.CountTracks(0)
+    for i = 0, count - 1 do
+        local track = reaper.GetTrack(0, i)
+        if track then
+            local _, tg = reaper.GetSetMediaTrackInfo_String(track, "GUID", "", false)
+            if tg == guid then
+                return {ok = true, ret = track, index = i}
+            end
+        end
+    end
+    return {ok = true, ret = nil, index = -1}
+end
+
+local function GetMediaItemTrack(item_arg)
+    local item = resolve_item(item_arg)
+    if not item then
+        return {ok = false, error = "Media item not found"}
+    end
+    local track = reaper.GetMediaItem_Track(item)
+    return {ok = true, ret = track}
+end
+
+local function GetCurrentProjectIndex()
+    local cur = reaper.EnumProjects(-1)
+    for i = 0, 64 do
+        local p = reaper.EnumProjects(i)
+        if not p then break end
+        if p == cur then
+            return {ok = true, ret = i}
+        end
+    end
+    return {ok = true, ret = 0}
+end
+
+local function SetMediaItemInfoValueByIndex(item_index, param_name, value)
+    local item = reaper.GetMediaItem(0, item_index)
+    if not item then
+        return {ok = false, error = "Media item not found at index " .. tostring(item_index)}
+    end
+    local res = reaper.SetMediaItemInfo_Value(item, param_name, value)
+    reaper.UpdateItemInProject(item)
+    return {ok = true, ret = res}
+end
+
+local function GetMediaItemInfoValueByIndex(item_index, param_name)
+    local item = reaper.GetMediaItem(0, item_index)
+    if not item then
+        return {ok = false, error = "Media item not found at index " .. tostring(item_index)}
+    end
+    local val = reaper.GetMediaItemInfo_Value(item, param_name)
+    return {ok = true, ret = val}
+end
+
+local function ResetTestProject()
+    reaper.PreventUIRefresh(1)
+    reaper.Main_OnCommand(1016, 0) -- Stop transport
+    -- Delete all tracks in reverse order
+    for i = reaper.CountTracks(0) - 1, 0, -1 do
+        local tr = reaper.GetTrack(0, i)
+        if tr then reaper.DeleteTrack(tr) end
+    end
+    -- Delete all markers and regions
+    local _, num_m, num_r = reaper.CountProjectMarkers(0)
+    for i = (num_m + num_r) - 1, 0, -1 do
+        local ret, isrgn, _, _, _, idx = reaper.EnumProjectMarkers(i)
+        if ret and ret > 0 then
+            reaper.DeleteProjectMarker(0, idx, isrgn)
+        end
+    end
+    -- Delete all tempo/time sig markers
+    for i = reaper.CountTempoTimeSigMarkers(0) - 1, 0, -1 do
+        reaper.DeleteTempoTimeSigMarker(0, i)
+    end
+    -- Reset tempo to 120 BPM, time sig 4/4
+    reaper.SetCurrentBPM(0, 120.0, false)
+    reaper.SetTempoTimeSigMarker(0, -1, 0.0, -1, -1, 120.0, 4, 4, false)
+    -- Reset cursor, time selection, loop range
+    reaper.SetEditCurPos(0.0, false, false)
+    reaper.GetSet_LoopTimeRange(true, false, 0.0, 0.0, false)
+    reaper.GetSet_LoopTimeRange(true, true, 0.0, 0.0, false)
+    reaper.GetSetRepeat(0)
+    -- Route any test recordings to /tmp/reaper_mcp_test_media
+    reaper.RecursiveCreateDirectory("/tmp/reaper_mcp_test_media", 0)
+    reaper.GetSetProjectInfo_String(0, "RECORD_PATH", "/tmp/reaper_mcp_test_media", true)
+    reaper.MarkProjectDirty(0)
+    reaper.PreventUIRefresh(-1)
+    reaper.UpdateArrange()
+    return {ok = true}
+end
+
+local function GetProjectSnapshot(include_fx_params, include_midi_notes)
+    local proj_name = reaper.GetProjectName(0, "") or ""
+    local proj_path = reaper.GetProjectPathEx(0, "") or ""
+    local _, proj_file = reaper.EnumProjects(-1)
+    local cursor = reaper.GetCursorPosition()
+    local _, cur_measures, cur_cml, cur_fullbeats, cur_cdenom = reaper.TimeMap2_timeToBeats(0, cursor)
+    local ts_start, ts_end = reaper.GetSet_LoopTimeRange(false, false, 0, 0, false)
+    local lp_start, lp_end = reaper.GetSet_LoopTimeRange(false, true, 0, 0, false)
+    local ts_num, ts_denom = reaper.TimeMap_GetTimeSigAtTime(0, cursor)
+
+    local markers = json_array({})
+    local regions = json_array({})
+    local _, nm, nr = reaper.CountProjectMarkers(0)
+    for i = 0, (nm + nr) - 1 do
+        local ret, isrgn, pos, rgnend, name, idx, color = reaper.EnumProjectMarkers3(0, i)
+        if ret and ret > 0 then
+            if isrgn then
+                regions[#regions + 1] = {index = idx, name = name, start = pos, ["end"] = rgnend, color = color}
+            else
+                markers[#markers + 1] = {index = idx, name = name, position = pos, color = color}
+            end
+        end
+    end
+
+    local tracks = json_array({})
+    local tc = reaper.CountTracks(0)
+    for t = 0, tc - 1 do
+        local tr = reaper.GetTrack(0, t)
+        if tr then
+            local _, name = reaper.GetTrackName(tr)
+            local _, guid = reaper.GetSetMediaTrackInfo_String(tr, "GUID", "", false)
+            local _, role = reaper.GetSetMediaTrackInfo_String(tr, "P_EXT:role", "", false)
+            if role and role ~= "" then role = role:gsub("^role:", "") else role = nil end
+
+            local vol = reaper.GetMediaTrackInfo_Value(tr, "D_VOL")
+            local pan = reaper.GetMediaTrackInfo_Value(tr, "D_PAN")
+
+            local sends = json_array({})
+            local send_cnt = reaper.GetTrackNumSends(tr, 0)
+            for s = 0, send_cnt - 1 do
+                local dest = reaper.GetTrackSendInfo_Value(tr, 0, s, "P_DESTTRACK")
+                local dest_idx = -1
+                local dest_name = ""
+                if dest then
+                    dest_idx = math.floor(reaper.GetMediaTrackInfo_Value(dest, "IP_TRACKNUMBER")) - 1
+                    local _, dn = reaper.GetTrackName(dest)
+                    dest_name = dn or ""
+                end
+                local svol = reaper.GetTrackSendInfo_Value(tr, 0, s, "D_VOL")
+                sends[#sends + 1] = {
+                    index = s,
+                    dest_track_index = dest_idx,
+                    dest_track_name = dest_name,
+                    volume_db = linear_to_db(svol),
+                    pan = reaper.GetTrackSendInfo_Value(tr, 0, s, "D_PAN"),
+                    muted = reaper.GetTrackSendInfo_Value(tr, 0, s, "B_MUTE") == 1,
+                }
+            end
+
+            local fx_list = json_array({})
+            local fx_cnt = reaper.TrackFX_GetCount(tr)
+            for f = 0, fx_cnt - 1 do
+                local _, fx_name = reaper.TrackFX_GetFXName(tr, f, "")
+                local _, preset = reaper.TrackFX_GetPreset(tr, f, "")
+                local fx_entry = {
+                    index = f,
+                    name = fx_name or "",
+                    enabled = reaper.TrackFX_GetEnabled(tr, f),
+                    offline = reaper.TrackFX_GetOffline(tr, f),
+                    preset = preset or "",
+                    num_params = reaper.TrackFX_GetNumParams(tr, f),
+                }
+                if include_fx_params then
+                    local params = json_array({})
+                    local limit = math.min(fx_entry.num_params, 128)
+                    for p = 0, limit - 1 do
+                        local _, pn = reaper.TrackFX_GetParamName(tr, f, p, "")
+                        local pv, pmin, pmax = reaper.TrackFX_GetParam(tr, f, p)
+                        local norm = reaper.TrackFX_GetParamNormalized(tr, f, p)
+                        local _, fmt = reaper.TrackFX_GetFormattedParamValue(tr, f, p, "")
+                        params[#params + 1] = {
+                            index = p,
+                            name = pn or "",
+                            value = pv,
+                            normalized = norm,
+                            formatted = fmt or "",
+                            min = pmin,
+                            max = pmax,
+                        }
+                    end
+                    fx_entry.params = params
+                end
+                fx_list[#fx_list + 1] = fx_entry
+            end
+
+            local items = json_array({})
+            local ic = reaper.CountTrackMediaItems(tr)
+            for i = 0, ic - 1 do
+                local it = reaper.GetTrackMediaItem(tr, i)
+                if it then
+                    local ipos = reaper.GetMediaItemInfo_Value(it, "D_POSITION")
+                    local ilen = reaper.GetMediaItemInfo_Value(it, "D_LENGTH")
+                    local take = reaper.GetActiveTake(it)
+                    local is_midi = take and reaper.TakeIsMIDI(take) or false
+                    local note_count = 0
+                    local notes_out = nil
+                    if is_midi and take then
+                        local _, nc = reaper.MIDI_CountEvts(take)
+                        note_count = nc
+                        if include_midi_notes then
+                            notes_out = json_array({})
+                            local nlim = math.min(nc, 512)
+                            for j = 0, nlim - 1 do
+                                local ok_n, sel, muted, sp, ep, ch, pitch, vel = reaper.MIDI_GetNote(take, j)
+                                if ok_n then
+                                    local sqn = reaper.MIDI_GetProjQNFromPPQPos(take, sp)
+                                    local eqn = reaper.MIDI_GetProjQNFromPPQPos(take, ep)
+                                    notes_out[#notes_out + 1] = {
+                                        pitch = pitch,
+                                        note = pitch_to_name(pitch),
+                                        start_beat = sqn,
+                                        duration_beats = eqn - sqn,
+                                        velocity = vel,
+                                        channel = ch,
+                                        muted = muted,
+                                    }
+                                end
+                            end
+                        end
+                    end
+                    local _, sb = reaper.TimeMap2_timeToBeats(0, ipos)
+                    local item_entry = {
+                        index = i,
+                        position = ipos,
+                        length = ilen,
+                        start_beat = sb,
+                        name = take and reaper.GetTakeName(take) or "",
+                        is_midi = is_midi,
+                        note_count = note_count,
+                    }
+                    if notes_out then item_entry.notes = notes_out end
+                    items[#items + 1] = item_entry
+                end
+            end
+
+            tracks[#tracks + 1] = {
+                index = t,
+                name = name or "",
+                guid = guid or "",
+                role = role,
+                folder_depth = reaper.GetMediaTrackInfo_Value(tr, "I_FOLDERDEPTH"),
+                volume_linear = vol,
+                volume_db = linear_to_db(vol),
+                pan = pan,
+                muted = reaper.GetMediaTrackInfo_Value(tr, "B_MUTE") == 1,
+                soloed = reaper.GetMediaTrackInfo_Value(tr, "I_SOLO") > 0,
+                armed = reaper.GetMediaTrackInfo_Value(tr, "I_RECARM") == 1,
+                main_send = reaper.GetMediaTrackInfo_Value(tr, "B_MAINSEND") == 1,
+                color = reaper.GetTrackColor(tr),
+                fx = fx_list,
+                sends = sends,
+                items = items,
+            }
+        end
+    end
+
+    return {
+        ok = true,
+        snapshot = {
+            project_name = proj_name,
+            project_path = proj_path,
+            project_file = proj_file or "",
+            dirty = reaper.IsProjectDirty(0) ~= 0,
+            length_seconds = reaper.GetProjectLength(0),
+            tempo = reaper.Master_GetTempo(),
+            time_signature = {numerator = ts_num, denominator = ts_denom},
+            play_state = reaper.GetPlayState(),
+            repeat_enabled = reaper.GetSetRepeat(-1) == 1,
+            cursor_seconds = cursor,
+            cursor_bar = (cur_measures or 0) + 1,
+            cursor_beat = (cur_fullbeats or 0),
+            time_selection = {start = ts_start, ["end"] = ts_end},
+            loop_range = {start = lp_start, ["end"] = lp_end},
+            track_count = tc,
+            markers = markers,
+            regions = regions,
+            tracks = tracks,
+        }
+    }
+end
+
+local function WriteMIDINotesBatch(track_index, notes, start_bar, length_bars, clear_existing, item_index)
+    local track = resolve_track(track_index)
+    if not track then
+        return {ok = false, error = "Track not found at index " .. tostring(track_index)}
+    end
+    if type(notes) ~= "table" then
+        return {ok = false, error = "notes must be an array"}
+    end
+
+    reaper.Undo_BeginBlock2(0)
+    reaper.PreventUIRefresh(1)
+
+    local s_bar = tonumber(start_bar) or 1
+    local l_bars = tonumber(length_bars) or 4
+    local item_start_qn = reaper.TimeMap2_beatsToTime and nil or 0
+    local start_time = reaper.TimeMap2_beatsToTime(0, 0, s_bar - 1)
+    local end_time = reaper.TimeMap2_beatsToTime(0, 0, (s_bar - 1) + l_bars)
+    if end_time <= start_time then
+        end_time = start_time + 4.0
+    end
+
+    local item = nil
+    local used_item_index = -1
+    if item_index ~= nil and item_index >= 0 then
+        item = reaper.GetTrackMediaItem(track, item_index)
+        used_item_index = item_index
+    end
+    if not item then
+        item = reaper.CreateNewMIDIItemInProj(track, start_time, end_time, false)
+        if not item then
+            reaper.PreventUIRefresh(-1)
+            reaper.Undo_EndBlock2(0, "Write MIDI notes batch", -1)
+            return {ok = false, error = "Failed to create MIDI item"}
+        end
+        for i = 0, reaper.CountTrackMediaItems(track) - 1 do
+            if reaper.GetTrackMediaItem(track, i) == item then
+                used_item_index = i
+                break
+            end
+        end
+    end
+
+    local take = reaper.GetActiveTake(item)
+    if not take or not reaper.TakeIsMIDI(take) then
+        reaper.PreventUIRefresh(-1)
+        reaper.Undo_EndBlock2(0, "Write MIDI notes batch", -1)
+        return {ok = false, error = "Target item is not a MIDI take"}
+    end
+
+    if clear_existing then
+        local _, nc = reaper.MIDI_CountEvts(take)
+        for i = nc - 1, 0, -1 do
+            reaper.MIDI_DeleteNote(take, i)
+        end
+    end
+
+    -- Anchor beat 0 of the note list to the item start in project QN
+    local item_pos = reaper.GetMediaItemInfo_Value(item, "D_POSITION")
+    local base_qn = reaper.TimeMap2_timeToQN(0, item_pos)
+    local max_end_time = reaper.GetMediaItemInfo_Value(item, "D_POSITION") + reaper.GetMediaItemInfo_Value(item, "D_LENGTH")
+
+    local inserted = 0
+    for _, n in ipairs(notes) do
+        if type(n) == "table" then
+            local pitch = parse_pitch(n.pitch ~= nil and n.pitch or n.note or 60)
+            local start_beat = tonumber(n.start_beat or n.beat or n.start or 0) or 0
+            local dur_beats = tonumber(n.duration_beats or n.duration or n.length or 0.5) or 0.5
+            local vel = math.max(1, math.min(127, math.floor(tonumber(n.velocity or n.vel or 100) or 100)))
+            local chan = math.max(0, math.min(15, math.floor(tonumber(n.channel or n.chan or 0) or 0)))
+            local muted = n.muted == true
+            local selected = n.selected == true
+
+            local sqn = base_qn + start_beat
+            local eqn = sqn + math.max(dur_beats, 0.01)
+            local sp = reaper.MIDI_GetPPQPosFromProjQN(take, sqn)
+            local ep = reaper.MIDI_GetPPQPosFromProjQN(take, eqn)
+            local nt_end = reaper.TimeMap2_QNToTime(0, eqn)
+            if nt_end > max_end_time then
+                max_end_time = nt_end
+            end
+            if reaper.MIDI_InsertNote(take, selected, muted, sp, ep, chan, pitch, vel, true) then
+                inserted = inserted + 1
+            end
+        end
+    end
+
+    -- Extend item length if notes extend past initial length
+    if max_end_time > item_pos + reaper.GetMediaItemInfo_Value(item, "D_LENGTH") then
+        reaper.SetMediaItemInfo_Value(item, "D_LENGTH", max_end_time - item_pos)
+    end
+
+    reaper.MIDI_Sort(take)
+    reaper.UpdateItemInProject(item)
+    reaper.PreventUIRefresh(-1)
+    reaper.UpdateArrange()
+    reaper.Undo_EndBlock2(0, "Write MIDI notes batch", -1)
+
+    return {
+        ok = true,
+        track_index = track_index,
+        item_index = used_item_index,
+        inserted = inserted,
+        start_time = item_pos,
+        end_time = max_end_time,
+    }
+end
+
+local function ReadMIDINotesBatch(track_index, item_index)
+    local items_to_read = {}
+    if track_index == nil then
+        for t = 0, reaper.CountTracks(0) - 1 do
+            local tr = reaper.GetTrack(0, t)
+            for i = 0, reaper.CountTrackMediaItems(tr) - 1 do
+                items_to_read[#items_to_read + 1] = {t = t, i = i, item = reaper.GetTrackMediaItem(tr, i)}
+            end
+        end
+    else
+        local tr = resolve_track(track_index)
+        if not tr then
+            return {ok = false, error = "Track not found at index " .. tostring(track_index)}
+        end
+        if item_index ~= nil and item_index >= 0 then
+            local it = reaper.GetTrackMediaItem(tr, item_index)
+            if not it then
+                return {ok = false, error = "Item not found at index " .. tostring(item_index)}
+            end
+            items_to_read[#items_to_read + 1] = {t = track_index, i = item_index, item = it}
+        else
+            for i = 0, reaper.CountTrackMediaItems(tr) - 1 do
+                items_to_read[#items_to_read + 1] = {t = track_index, i = i, item = reaper.GetTrackMediaItem(tr, i)}
+            end
+        end
+    end
+
+    local all_notes = json_array({})
+    local min_pitch, max_pitch = nil, nil
+    for _, entry in ipairs(items_to_read) do
+        local take = reaper.GetActiveTake(entry.item)
+        if take and reaper.TakeIsMIDI(take) then
+            local _, nc = reaper.MIDI_CountEvts(take)
+            local item_pos = reaper.GetMediaItemInfo_Value(entry.item, "D_POSITION")
+            local item_qn = reaper.TimeMap2_timeToQN(0, item_pos)
+            for j = 0, nc - 1 do
+                local ok_n, sel, muted, sp, ep, ch, pitch, vel = reaper.MIDI_GetNote(take, j)
+                if ok_n then
+                    local sqn = reaper.MIDI_GetProjQNFromPPQPos(take, sp)
+                    local eqn = reaper.MIDI_GetProjQNFromPPQPos(take, ep)
+                    local st = reaper.MIDI_GetProjTimeFromPPQPos(take, sp)
+                    if not min_pitch or pitch < min_pitch then min_pitch = pitch end
+                    if not max_pitch or pitch > max_pitch then max_pitch = pitch end
+                    all_notes[#all_notes + 1] = {
+                        track_index = entry.t,
+                        item_index = entry.i,
+                        note_index = j,
+                        pitch = pitch,
+                        note_name = pitch_to_name(pitch),
+                        start_beat = sqn - item_qn,
+                        project_beat = sqn,
+                        duration_beats = eqn - sqn,
+                        start_time = st,
+                        velocity = vel,
+                        channel = ch,
+                        selected = sel,
+                        muted = muted,
+                    }
+                end
+            end
+        end
+    end
+
+    return {
+        ok = true,
+        count = #all_notes,
+        min_pitch = min_pitch,
+        max_pitch = max_pitch,
+        notes = all_notes,
+    }
+end
+
+local function SplitItemsAtPosition(pos, track_index)
+    local split_pos = tonumber(pos)
+    if split_pos == nil then
+        split_pos = reaper.GetCursorPosition()
+    end
+
+    local targets = {}
+    if track_index ~= nil then
+        local tr = resolve_track(track_index)
+        if tr then
+            for i = 0, reaper.CountTrackMediaItems(tr) - 1 do
+                targets[#targets + 1] = reaper.GetTrackMediaItem(tr, i)
+            end
+        end
+    else
+        local sel_cnt = reaper.CountSelectedMediaItems(0)
+        if sel_cnt > 0 then
+            for i = 0, sel_cnt - 1 do
+                targets[#targets + 1] = reaper.GetSelectedMediaItem(0, i)
+            end
+        else
+            for t = 0, reaper.CountTracks(0) - 1 do
+                local tr = reaper.GetTrack(0, t)
+                for i = 0, reaper.CountTrackMediaItems(tr) - 1 do
+                    targets[#targets + 1] = reaper.GetTrackMediaItem(tr, i)
+                end
+            end
+        end
+    end
+
+    local splits = 0
+    for _, item in ipairs(targets) do
+        local ipos = reaper.GetMediaItemInfo_Value(item, "D_POSITION")
+        local ilen = reaper.GetMediaItemInfo_Value(item, "D_LENGTH")
+        if split_pos > ipos + 1e-4 and split_pos < ipos + ilen - 1e-4 then
+            local new_item = reaper.SplitMediaItem(item, split_pos)
+            if new_item then splits = splits + 1 end
+        end
+    end
+    reaper.UpdateArrange()
+    return {ok = true, position = split_pos, splits = splits}
+end
+
+local function FadeItems(direction, duration, track_index)
+    local dur = math.max(0.0, tonumber(duration) or 0.1)
+    local targets = {}
+    if track_index ~= nil then
+        local tr = resolve_track(track_index)
+        if tr then
+            for i = 0, reaper.CountTrackMediaItems(tr) - 1 do
+                targets[#targets + 1] = reaper.GetTrackMediaItem(tr, i)
+            end
+        end
+    else
+        local sel_cnt = reaper.CountSelectedMediaItems(0)
+        if sel_cnt > 0 then
+            for i = 0, sel_cnt - 1 do
+                targets[#targets + 1] = reaper.GetSelectedMediaItem(0, i)
+            end
+        else
+            for t = 0, reaper.CountTracks(0) - 1 do
+                local tr = reaper.GetTrack(0, t)
+                for i = 0, reaper.CountTrackMediaItems(tr) - 1 do
+                    targets[#targets + 1] = reaper.GetTrackMediaItem(tr, i)
+                end
+            end
+        end
+    end
+
+    local dir = (direction or "in"):lower()
+    local updated = 0
+    for _, item in ipairs(targets) do
+        local ilen = reaper.GetMediaItemInfo_Value(item, "D_LENGTH")
+        local d = math.min(dur, ilen * 0.5)
+        if dir == "in" or dir == "both" then
+            reaper.SetMediaItemInfo_Value(item, "D_FADEINLEN", d)
+        end
+        if dir == "out" or dir == "both" then
+            reaper.SetMediaItemInfo_Value(item, "D_FADEOUTLEN", d)
+        end
+        reaper.UpdateItemInProject(item)
+        updated = updated + 1
+    end
+    reaper.UpdateArrange()
+    return {ok = true, direction = dir, duration = dur, items_updated = updated}
+end
+
+local function ListInstalledFX(query, fx_type, limit)
+    local q = (query or ""):lower():match("^%s*(.-)%s*$")
+    local kind = (fx_type or "all"):lower()
+    local max_n = tonumber(limit) or 50
+    local tokens = {}
+    if q ~= "" then
+        for tok in q:gmatch("%S+") do
+            tokens[#tokens + 1] = tok
+        end
+    end
+
+    local matches = {}
+    local total_scanned = 0
+    local idx = 0
+
+    while true do
+        local ok_fx, name, ident = reaper.EnumInstalledFX(idx)
+        if not ok_fx or not name then break end
+        total_scanned = total_scanned + 1
+        local nl = name:lower()
+        local il = (ident or ""):lower()
+        local combined = nl .. " " .. il
+
+        local fmt = name:match("^(%w+):") or ""
+        local developer = name:match("%(([^()]+)%)%s*$" ) or ""
+        local is_inst = nl:find("vsti") ~= nil or nl:find("aui") ~= nil or nl:find("clapi") ~= nil
+                        or nl:find("synth") ~= nil or nl:find("sampler") ~= nil or nl:find("dls") ~= nil
+        local type_ok = (kind == "all")
+                        or (kind == "instrument" and is_inst)
+                        or (kind == "effect" and not is_inst)
+
+        local query_ok = true
+        for _, tok in ipairs(tokens) do
+            if not combined:find(tok, 1, true) then
+                query_ok = false
+                break
+            end
+        end
+
+        if type_ok and query_ok then
+            -- Strip "VSTi: " etc. prefix for exact/prefix ranking
+            local bare = nl:gsub("^%w+:%s*", "")
+            local score = 1
+            if q == "" then
+                score = 1
+            elseif bare == q or nl == q then
+                score = 100
+            elseif bare:sub(1, #q) == q then
+                score = 80
+            elseif bare:find(q, 1, true) then
+                score = 60
+            elseif nl:find(q, 1, true) then
+                score = 50
+            else
+                -- Multi-token match score weighted by how early tokens match
+                score = 20 + #tokens * 5
+                for _, tok in ipairs(tokens) do
+                    if bare:find(tok, 1, true) then score = score + 10 end
+                end
+            end
+            matches[#matches + 1] = {
+                name = name,
+                ident = ident or "",
+                format = fmt,
+                developer = developer,
+                is_instrument = is_inst,
+                score = score,
+            }
+        end
+        idx = idx + 1
+    end
+
+    table.sort(matches, function(a, b)
+        if a.score ~= b.score then return a.score > b.score end
+        return a.name:lower() < b.name:lower()
+    end)
+
+    local results = json_array({})
+    local out_n = math.min(#matches, max_n)
+    for i = 1, out_n do
+        results[i] = matches[i]
+    end
+
+    return {ok = true, total_scanned = total_scanned, count = #results, plugins = results}
+end
+
+local function InspectTrackFX(track_index, fx_index)
+    local tr = resolve_track(track_index)
+    if not tr then
+        return {ok = false, error = "Track not found at index " .. tostring(track_index)}
+    end
+    local fx_idx = tonumber(fx_index) or 0
+    local fx_cnt = reaper.TrackFX_GetCount(tr)
+    if fx_idx < 0 or fx_idx >= fx_cnt then
+        return {ok = false, error = "FX index out of range: " .. tostring(fx_idx) .. " (count=" .. tostring(fx_cnt) .. ")"}
+    end
+    local _, fx_name = reaper.TrackFX_GetFXName(tr, fx_idx, "")
+    local _, preset = reaper.TrackFX_GetPreset(tr, fx_idx, "")
+    local num_params = reaper.TrackFX_GetNumParams(tr, fx_idx)
+    local params = json_array({})
+    for p = 0, num_params - 1 do
+        local _, pname = reaper.TrackFX_GetParamName(tr, fx_idx, p, "")
+        local pv, pmin, pmax = reaper.TrackFX_GetParam(tr, fx_idx, p)
+        local norm = reaper.TrackFX_GetParamNormalized(tr, fx_idx, p)
+        local _, fmt = reaper.TrackFX_GetFormattedParamValue(tr, fx_idx, p, "")
+        params[#params + 1] = {
+            index = p,
+            name = pname or "",
+            value = pv,
+            normalized = norm,
+            formatted = fmt or "",
+            min = pmin,
+            max = pmax,
+        }
+    end
+    return {
+        ok = true,
+        track_index = track_index,
+        fx_index = fx_idx,
+        name = fx_name or "",
+        enabled = reaper.TrackFX_GetEnabled(tr, fx_idx),
+        offline = reaper.TrackFX_GetOffline(tr, fx_idx),
+        preset = preset or "",
+        num_params = num_params,
+        params = params,
+    }
+end
+
+local function SetTrackFXParams(track_index, fx_index, params, normalized)
+    local tr = resolve_track(track_index)
+    if not tr then
+        return {ok = false, error = "Track not found at index " .. tostring(track_index)}
+    end
+    local fx_idx = tonumber(fx_index) or 0
+    if fx_idx < 0 or fx_idx >= reaper.TrackFX_GetCount(tr) then
+        return {ok = false, error = "FX index out of range"}
+    end
+    local use_norm = (normalized == nil) and true or (normalized == true)
+    local num_params = reaper.TrackFX_GetNumParams(tr, fx_idx)
+    local names = {}
+    for p = 0, num_params - 1 do
+        local _, pn = reaper.TrackFX_GetParamName(tr, fx_idx, p, "")
+        names[p] = (pn or "")
+    end
+
+    local updated = json_array({})
+    local missing = json_array({})
+    for k, v in pairs(params or {}) do
+        local target_p = nil
+        local as_num = tonumber(k)
+        if as_num and as_num == math.floor(as_num) and as_num >= 0 and as_num < num_params then
+            target_p = as_num
+        else
+            local kl = tostring(k):lower()
+            for p = 0, num_params - 1 do
+                if names[p]:lower() == kl then
+                    target_p = p
+                    break
+                end
+            end
+            if target_p == nil then
+                for p = 0, num_params - 1 do
+                    if names[p]:lower():find(kl, 1, true) then
+                        target_p = p
+                        break
+                    end
+                end
+            end
+        end
+
+        if target_p ~= nil then
+            local val = tonumber(v) or 0.0
+            if use_norm then
+                val = math.max(0.0, math.min(1.0, val))
+                reaper.TrackFX_SetParamNormalized(tr, fx_idx, target_p, val)
+            else
+                reaper.TrackFX_SetParam(tr, fx_idx, target_p, val)
+            end
+            local _, fmt = reaper.TrackFX_GetFormattedParamValue(tr, fx_idx, target_p, "")
+            updated[#updated + 1] = {
+                index = target_p,
+                name = names[target_p],
+                value = val,
+                formatted = fmt or "",
+            }
+        else
+            missing[#missing + 1] = tostring(k)
+        end
+    end
+
+    return {ok = true, updated = updated, missing = missing}
+end
+
+local function InsertEnvelopePointsBatch(track_index, envelope_name, points, clear_existing)
+    local tr = resolve_track(track_index)
+    if not tr then
+        return {ok = false, error = "Track not found at index " .. tostring(track_index)}
+    end
+    local env = reaper.GetTrackEnvelopeByName(tr, envelope_name)
+    if not env then
+        -- Auto-create/show common envelopes
+        reaper.SetOnlyTrackSelected(tr)
+        local el = (envelope_name or ""):lower()
+        if el == "volume" then
+            reaper.Main_OnCommand(40406, 0)
+        elseif el == "pan" then
+            reaper.Main_OnCommand(40407, 0)
+        elseif el == "mute" then
+            reaper.Main_OnCommand(40867, 0)
+        end
+        env = reaper.GetTrackEnvelopeByName(tr, envelope_name)
+    end
+    if not env then
+        return {ok = false, error = "Envelope not found: " .. tostring(envelope_name)}
+    end
+
+    if clear_existing then
+        local cnt = reaper.CountEnvelopePoints(env)
+        for i = cnt - 1, 0, -1 do
+            reaper.DeleteEnvelopePointEx(env, -1, i)
+        end
+    end
+
+    local inserted = 0
+    for _, pt in ipairs(points or {}) do
+        if type(pt) == "table" then
+            local t = tonumber(pt.time or pt[1] or 0) or 0
+            local val = tonumber(pt.value or pt[2] or 1.0) or 1.0
+            local shape = math.floor(tonumber(pt.shape or pt[3] or 0) or 0)
+            local tension = tonumber(pt.tension or pt[4] or 0) or 0
+            if reaper.InsertEnvelopePoint(env, t, val, shape, tension, false, true) then
+                inserted = inserted + 1
+            end
+        end
+    end
+    reaper.Envelope_SortPoints(env)
+    reaper.UpdateArrange()
+    return {ok = true, envelope = envelope_name, inserted = inserted, total_points = reaper.CountEnvelopePoints(env)}
+end
+
+local function SetTrackColorRGB(track_index, r, g, b)
+    local tr = resolve_track(track_index)
+    if not tr then
+        return {ok = false, error = "Track not found at index " .. tostring(track_index)}
+    end
+    local native = reaper.ColorToNative(math.floor(r), math.floor(g), math.floor(b)) | 0x01000000
+    reaper.SetTrackColor(tr, native)
+    return {ok = true, color = native}
+end
+
+local function GroupTracksIntoFolder(track_indices, folder_name)
+    if type(track_indices) ~= "table" or #track_indices == 0 then
+        return {ok = false, error = "track_indices must be a non-empty list"}
+    end
+    local sorted = {}
+    for _, idx in ipairs(track_indices) do
+        sorted[#sorted + 1] = math.floor(idx)
+    end
+    table.sort(sorted)
+    local first_idx = sorted[1]
+    local last_idx = sorted[#sorted]
+    if first_idx < 0 or last_idx >= reaper.CountTracks(0) then
+        return {ok = false, error = "Track index out of range"}
+    end
+
+    reaper.Undo_BeginBlock2(0)
+    reaper.InsertTrackAtIndex(first_idx, true)
+    local folder_track = reaper.GetTrack(0, first_idx)
+    reaper.GetSetMediaTrackInfo_String(folder_track, "P_NAME", folder_name or "Group", true)
+    reaper.SetMediaTrackInfo_Value(folder_track, "I_FOLDERDEPTH", 1)
+
+    -- Shift last child index by +1 because folder track was inserted before first_idx
+    local shifted_last = last_idx + 1
+    local last_child = reaper.GetTrack(0, shifted_last)
+    if last_child then
+        local cur_depth = reaper.GetMediaTrackInfo_Value(last_child, "I_FOLDERDEPTH")
+        reaper.SetMediaTrackInfo_Value(last_child, "I_FOLDERDEPTH", cur_depth - 1)
+    end
+    reaper.TrackList_AdjustWindows(false)
+    reaper.Undo_EndBlock2(0, "Group tracks into folder", -1)
+    return {ok = true, folder_track_index = first_idx, folder_name = folder_name or "Group"}
+end
+
+local BLOCKED_LUA_REAPER_FUNCS = {
+    ShowMessageBox = true,
+    MB = true,
+    GetUserInputs = true,
+    DoActionShortcutDialog = true,
+    EditTempoTimeSigMarker = true,
+    Main_SaveProject = true,
+}
+
+local BLOCKED_MODAL_ACTIONS = {
+    [41824] = true, -- File: Render project to disk... (modal)
+    [41825] = true, -- File: Render project using most recent settings (if unset)
+    [40015] = true, -- File: Render project...
+    [40022] = true, -- File: Save project as...
+    [40025] = true, -- File: Open project...
+}
+
+local function ExecuteLua(code, undo_label)
+    if type(code) ~= "string" or code == "" then
+        return {ok = false, error = "code must be a non-empty string"}
+    end
+
+    -- Build a sandboxed reaper proxy blocking modal dialogs
+    local safe_reaper = setmetatable({}, {
+        __index = function(_, k)
+            if BLOCKED_LUA_REAPER_FUNCS[k] then
+                return function()
+                    error("REAPER function '" .. tostring(k) .. "' is blocked in execute_lua because it opens a modal dialog or risks hanging the bridge")
+                end
+            end
+            if k == "Main_OnCommand" or k == "Main_OnCommandEx" then
+                return function(cmd, flag, proj)
+                    if BLOCKED_MODAL_ACTIONS[cmd] then
+                        error("Action " .. tostring(cmd) .. " is blocked in execute_lua because it opens a modal dialog")
+                    end
+                    if k == "Main_OnCommandEx" then
+                        return reaper.Main_OnCommandEx(cmd, flag or 0, proj or 0)
+                    end
+                    return reaper.Main_OnCommand(cmd, flag or 0)
+                end
+            end
+            return reaper[k]
+        end,
+        __newindex = function()
+            error("reaper table is read-only inside execute_lua")
+        end
+    })
+
+    local env = {
+        reaper = safe_reaper,
+        math = math,
+        string = string,
+        table = table,
+        utf8 = utf8,
+        pairs = pairs,
+        ipairs = ipairs,
+        next = next,
+        select = select,
+        tonumber = tonumber,
+        tostring = tostring,
+        type = type,
+        pcall = pcall,
+        xpcall = xpcall,
+        error = error,
+        assert = assert,
+        unpack = table.unpack,
+        json_array = json_array,
+        -- Note: os, io, package, require, dofile, loadfile, debug intentionally omitted
+    }
+
+    local chunk, load_err = load(code, "=execute_lua", "t", env)
+    if not chunk then
+        return {ok = false, error = "Lua compile error: " .. tostring(load_err)}
+    end
+
+    reaper.Undo_BeginBlock2(0)
+    reaper.PreventUIRefresh(1)
+    local ok, res = pcall(chunk)
+    reaper.PreventUIRefresh(-1)
+    reaper.UpdateArrange()
+    reaper.Undo_EndBlock2(0, undo_label or "MCP Lua Script", -1)
+
+    if not ok then
+        return {ok = false, error = "Lua runtime error: " .. tostring(res)}
+    end
+    return {ok = true, ret = res}
 end
 
 -- Export function table for DSL
@@ -848,7 +2224,30 @@ DSL_FUNCTIONS = {
 
     -- Item copy/paste
     SelectItemsOnTrackByPosition = SelectItemsOnTrackByPosition,
-    CopyItemsToPosition = CopyItemsToPosition
+    CopyItemsToPosition = CopyItemsToPosition,
+
+    -- Agentic & diagnostic helpers
+    __bridge_ping = BridgePing,
+    GetProjectLength = GetProjectLength,
+    GetTrackCount = GetTrackCount,
+    GetTrackByGUID = GetTrackByGUID,
+    GetMediaItemTrack = GetMediaItemTrack,
+    GetCurrentProjectIndex = GetCurrentProjectIndex,
+    SetMediaItemInfoValueByIndex = SetMediaItemInfoValueByIndex,
+    GetMediaItemInfoValueByIndex = GetMediaItemInfoValueByIndex,
+    ResetTestProject = ResetTestProject,
+    GetProjectSnapshot = GetProjectSnapshot,
+    WriteMIDINotesBatch = WriteMIDINotesBatch,
+    ReadMIDINotesBatch = ReadMIDINotesBatch,
+    SplitItemsAtPosition = SplitItemsAtPosition,
+    FadeItems = FadeItems,
+    ListInstalledFX = ListInstalledFX,
+    InspectTrackFX = InspectTrackFX,
+    SetTrackFXParams = SetTrackFXParams,
+    InsertEnvelopePointsBatch = InsertEnvelopePointsBatch,
+    SetTrackColorRGB = SetTrackColorRGB,
+    GroupTracksIntoFolder = GroupTracksIntoFolder,
+    ExecuteLua = ExecuteLua
 }
 
 -- Which request files are actually on disk right now.
@@ -864,18 +2263,21 @@ local function pending_request_ids()
     while true do
         local name = reaper.EnumerateFiles(bridge_dir, idx)
         if not name then break end
-        local id = name:match('^request_(%d+)%.json$')
-        if id then ids[#ids + 1] = tonumber(id) end
+        local id_str = name:match('^request_(%d+)%.json$')
+        if id_str then
+            ids[#ids + 1] = {num = tonumber(id_str) or 0, str = id_str}
+        end
         idx = idx + 1
     end
-    table.sort(ids)          -- answer in the order the ids were numbered
+    table.sort(ids, function(a, b) return a.num < b.num end)
     return ids
 end
 
 -- Main processing function
 local function process_request()
     -- Only the requests that exist -- see pending_request_ids above.
-    for _, i in ipairs(pending_request_ids()) do
+    for _, req_entry in ipairs(pending_request_ids()) do
+        local i = req_entry.str
         local numbered_request_file = bridge_dir .. 'request_' .. i .. '.json'
         local numbered_response_file = bridge_dir .. 'response_' .. i .. '.json'
         
@@ -884,21 +2286,25 @@ local function process_request()
             local ok, err = pcall(function()
                 -- Read and process request
                 local request_data = read_file(numbered_request_file)
-                if request_data then
-                    reaper.ShowConsoleMsg("Processing request " .. i .. ": " .. request_data .. "\n")
+                if not request_data or request_data == "" then
+                    write_file(numbered_response_file, encode_json({ok = false, error = "Empty request file"}))
+                else
+                    debug_log("Processing request " .. i .. ": " .. request_data .. "\n")
                     
                     -- Parse the request
                     local request = decode_json(request_data)
-                    if request and request.func then
+                    if not (request and request.func) then
+                        write_file(numbered_response_file, encode_json({ok = false, error = "Malformed JSON request"}))
+                    else
                         local fname = request.func
-                        local args = request.args or {}
+                        local args, args_n = hydrate_args(request.args)
                     
                     -- Call the REAPER function
                     local response = {ok = false}
                     
                     -- Handle all API functions
-                                        if DSL_FUNCTIONS[fname] then
-                        local result = DSL_FUNCTIONS[fname](table.unpack(args))
+                    if DSL_FUNCTIONS[fname] then
+                        local result = DSL_FUNCTIONS[fname](table.unpack(args, 1, args_n))
                         -- Copy all fields from result to response
                         for k, v in pairs(result) do
                             response[k] = v
@@ -1645,14 +3051,15 @@ local function process_request()
                         end
                     
                     elseif fname == "GetProjectName" then
-                        local retval, name = reaper.GetProjectName(args[1] or 0, "", 512)
+                        local name = reaper.GetProjectName(args[1] or 0, "")
                         response.ok = true
-                        response.ret = {name}
+                        response.ret = name or ""
                     
                     elseif fname == "GetProjectPath" then
-                        local path = reaper.GetProjectPath("", 2048)
+                        local path = reaper.GetProjectPathEx(args[1] or 0, "")
                         response.ok = true
-                        response.ret = path
+                        response.ret = path or ""
+                        response.path = path or ""
                     
                     elseif fname == "Main_SaveProject" then
                         reaper.Main_SaveProject(args[1] or 0, args[2] or false)
@@ -1703,8 +3110,10 @@ local function process_request()
                         end
                     
                     elseif fname == "SetEditCurPos" then
-                        if #args >= 1 then
-                            reaper.SetEditCurPos(args[1], args[2] or true, args[3] or false)
+                        if args_n >= 1 then
+                            local moveview = (args[2] == nil) and true or args[2]
+                            local seekplay = (args[3] == nil) and false or args[3]
+                            reaper.SetEditCurPos(args[1], moveview, seekplay)
                             response.ok = true
                         else
                             response.error = "SetEditCurPos requires at least 1 argument"
@@ -1783,9 +3192,10 @@ local function process_request()
                         end
                     
                     elseif fname == "DeleteProjectMarker" then
-                        if #args >= 3 then
+                        if args_n >= 3 then
                             local result = reaper.DeleteProjectMarker(args[1], args[2], args[3])
-                            response.ok = result
+                            response.ok = result and true or false
+                            response.ret = result and true or false
                         else
                             response.error = "DeleteProjectMarker requires 3 arguments"
                         end
@@ -1793,17 +3203,26 @@ local function process_request()
                     elseif fname == "CountProjectMarkers" then
                         local ret, num_markers, num_regions = reaper.CountProjectMarkers(args[1] or 0)
                         response.ok = true
-                        response.ret = {num_markers, num_regions}
+                        response.ret = json_array({num_markers, num_regions})
+                        response.num_markers = num_markers
+                        response.num_regions = num_regions
                     
                     elseif fname == "EnumProjectMarkers" then
-                        if #args >= 1 then
+                        if args_n >= 1 then
                             local ret, is_region, pos, region_end, name, idx = reaper.EnumProjectMarkers(args[1])
-                            if ret then
+                            if ret and ret > 0 then
                                 response.ok = true
-                                response.ret = {ret, is_region, pos, region_end, name, idx}
+                                response.ret = json_array({ret, is_region, pos, region_end, name or "", idx})
+                                response.retval = ret
+                                response.isrgn = is_region
+                                response.pos = pos
+                                response.rgnend = region_end
+                                response.name = name or ""
+                                response.markrgnindexnumber = idx
                             else
                                 response.ok = true
-                                response.ret = {}
+                                response.ret = json_array({})
+                                response.retval = 0
                             end
                         else
                             response.error = "EnumProjectMarkers requires 1 argument"
@@ -2387,7 +3806,7 @@ local function process_request()
                     
                     elseif fname == "TrackFX_GetFXName" then
                         -- Get FX name
-                        if #args >= 4 then
+                        if args_n >= 2 then
                             local track = nil
                             if type(args[1]) == "number" then
                                 track = reaper.GetTrack(0, args[1])
@@ -2399,7 +3818,7 @@ local function process_request()
                             end
                             
                             if track then
-                                local retval, name = reaper.TrackFX_GetFXName(track, args[2], "", args[4] or 256)
+                                local retval, name = reaper.TrackFX_GetFXName(track, args[2], "")
                                 if retval then
                                     response.ret = name
                                     response.ok = true
@@ -2496,7 +3915,7 @@ local function process_request()
                     
                     elseif fname == "TrackFX_GetParamName" then
                         -- Get FX parameter name
-                        if #args >= 4 then
+                        if args_n >= 3 then
                             local track = nil
                             if type(args[1]) == "number" then
                                 track = reaper.GetTrack(0, args[1])
@@ -2508,7 +3927,7 @@ local function process_request()
                             end
                             
                             if track then
-                                local retval, name = reaper.TrackFX_GetParamName(track, args[2], args[3], "", args[4] or 256)
+                                local retval, name = reaper.TrackFX_GetParamName(track, args[2], args[3], "")
                                 if retval then
                                     response.ret = name
                                     response.ok = true
@@ -2527,7 +3946,7 @@ local function process_request()
                     
                     elseif fname == "TrackFX_GetPreset" then
                         -- Get FX preset name
-                        if #args >= 3 then
+                        if args_n >= 2 then
                             local track = nil
                             if type(args[1]) == "number" then
                                 track = reaper.GetTrack(0, args[1])
@@ -2539,7 +3958,7 @@ local function process_request()
                             end
                             
                             if track then
-                                local retval, name = reaper.TrackFX_GetPreset(track, args[2], "", args[3] or 256)
+                                local retval, name = reaper.TrackFX_GetPreset(track, args[2], "")
                                 if retval then
                                     response.ret = name
                                     response.ok = true
@@ -2908,28 +4327,6 @@ local function process_request()
                             response.ok = false
                         end
                     
-                    elseif fname == "AddTakeToMediaItem" then
-                        -- Add take to media item
-                        if #args >= 1 then
-                            local take = reaper.AddTakeToMediaItem(args[1])
-                            response.ok = true
-                            response.ret = take
-                        else
-                            response.error = "AddTakeToMediaItem requires 1 argument"
-                            response.ok = false
-                        end
-                    
-                    elseif fname == "CountTakes" then
-                        -- Count takes in media item
-                        if #args >= 1 then
-                            local count = reaper.CountTakes(args[1])
-                            response.ok = true
-                            response.ret = count
-                        else
-                            response.error = "CountTakes requires 1 argument"
-                            response.ok = false
-                        end
-                    
                     elseif fname == "GetTake" then
                         -- Get take from item by indices
                         if #args >= 2 then
@@ -3040,28 +4437,6 @@ local function process_request()
                             response.ret = dir or ""
                         else
                             response.error = "EnumerateSubdirectories requires 2 arguments"
-                            response.ok = false
-                        end
-                    
-                    elseif fname == "GetProjectPath" then
-                        -- Get project path
-                        if #args >= 1 then
-                            local path = reaper.GetProjectPath(args[1])
-                            response.ok = true
-                            response.ret = path or ""
-                        else
-                            response.error = "GetProjectPath requires 1 argument"
-                            response.ok = false
-                        end
-                    
-                    elseif fname == "GetProjectName" then
-                        -- Get project name
-                        if #args >= 1 then
-                            local name = reaper.GetProjectName(args[1])
-                            response.ok = true
-                            response.ret = name or ""
-                        else
-                            response.error = "GetProjectName requires 1 argument"
                             response.ok = false
                         end
                     
@@ -3253,21 +4628,6 @@ local function process_request()
                             response.ok = false
                         end
                     
-                    elseif fname == "EnumProjectMarkers" then
-                        -- Enumerate project markers
-                        if #args >= 1 then
-                            local retval, isrgn, pos, rgnend, name, markrgnindexnumber = reaper.EnumProjectMarkers(args[1])
-                            response.ok = retval > 0
-                            response.isrgn = isrgn
-                            response.pos = pos
-                            response.rgnend = rgnend
-                            response.name = name or ""
-                            response.markrgnindexnumber = markrgnindexnumber
-                        else
-                            response.error = "EnumProjectMarkers requires 1 argument"
-                            response.ok = false
-                        end
-                    
                     elseif fname == "EnumProjectMarkers3" then
                         -- Enumerate project markers with color
                         if #args >= 2 then
@@ -3281,18 +4641,6 @@ local function process_request()
                             response.color = color
                         else
                             response.error = "EnumProjectMarkers3 requires 2 arguments"
-                            response.ok = false
-                        end
-                    
-                    elseif fname == "CountProjectMarkers" then
-                        -- Count project markers
-                        if #args >= 1 then
-                            local num_markers, num_regions = reaper.CountProjectMarkers(args[1])
-                            response.ok = true
-                            response.num_markers = num_markers
-                            response.num_regions = num_regions
-                        else
-                            response.error = "CountProjectMarkers requires 1 argument"
                             response.ok = false
                         end
                     
@@ -3316,17 +4664,6 @@ local function process_request()
                             response.ok = false
                         end
                     
-                    elseif fname == "DeleteProjectMarker" then
-                        -- Delete project marker
-                        if #args >= 3 then
-                            local result = reaper.DeleteProjectMarker(args[1], args[2], args[3])
-                            response.ok = true
-                            response.ret = result
-                        else
-                            response.error = "DeleteProjectMarker requires 3 arguments"
-                            response.ok = false
-                        end
-                    
                     elseif fname == "GoToMarker" then
                         -- Go to marker
                         if #args >= 3 then
@@ -3345,23 +4682,6 @@ local function process_request()
                             response.ret = count
                         else
                             response.error = "CountTrackEnvelopes requires 1 argument"
-                            response.ok = false
-                        end
-                    
-                    elseif fname == "GetTrackName" then
-                        -- Get track name
-                        if #args >= 1 then
-                            local track = reaper.GetTrack(0, args[1])
-                            if track then
-                                local retval, name = reaper.GetTrackName(track)
-                                response.ok = retval
-                                response.ret = name or ""
-                            else
-                                response.error = "Track not found"
-                                response.ok = false
-                            end
-                        else
-                            response.error = "GetTrackName requires 1 argument"
                             response.ok = false
                         end
                     
@@ -4068,32 +5388,12 @@ local function process_request()
                         end
                     
                     elseif fname == "GetProjectInfo" then
-                        -- Get project info (simplified)
-                        if #args >= 2 then
-                            local proj = args[1]
-                            local param = args[2]
-                            if param == "PROJECT_FRAMERATE" then
-                                -- Get project frame rate (default 30)
-                                local fps = 30.0  -- Default
-                                response.ok = true
-                                response.ret = fps
-                            else
-                                response.error = "Unknown project info parameter: " .. param
-                                response.ok = false
-                            end
+                        if args_n >= 2 then
+                            local val = reaper.GetSetProjectInfo(args[1] or 0, args[2], 0, false)
+                            response.ok = true
+                            response.ret = val
                         else
                             response.error = "GetProjectInfo requires 2 arguments"
-                            response.ok = false
-                        end
-                    
-                    elseif fname == "SetEditCurPos" then
-                        -- Set edit cursor position
-                        if #args >= 3 then
-                            reaper.SetEditCurPos(args[1], args[2], args[3])
-                            response.ok = true
-                            response.ret = true
-                        else
-                            response.error = "SetEditCurPos requires 3 arguments"
                             response.ok = false
                         end
                     
@@ -4143,34 +5443,6 @@ local function process_request()
                             response.ok = false
                         end
                     
-                    elseif fname == "DeleteExtState" then
-                        -- Delete extended state
-                        if #args >= 3 then
-                            reaper.DeleteExtState(args[1], args[2], args[3])
-                            response.ok = true
-                            response.ret = true
-                        else
-                            response.error = "DeleteExtState requires 3 arguments"
-                            response.ok = false
-                        end
-                    
-                    elseif fname == "GetResourcePath" then
-                        -- Get REAPER resource path
-                        local path = reaper.GetResourcePath()
-                        response.ok = true
-                        response.ret = path
-                    
-                    elseif fname == "ShowConsoleMsg" then
-                        -- Show console message
-                        if #args >= 1 then
-                            reaper.ShowConsoleMsg(args[1])
-                            response.ok = true
-                            response.ret = true
-                        else
-                            response.error = "ShowConsoleMsg requires 1 argument"
-                            response.ok = false
-                        end
-                    
                     elseif fname == "ValidatePtr" then
                         -- Validate pointer
                         if #args >= 2 then
@@ -4199,43 +5471,14 @@ local function process_request()
                             response.ok = false
                         end
                     
-                    elseif fname == "GetProjectName" then
-                        -- Get project name
-                        if #args >= 2 then
-                            local name = reaper.GetProjectName(args[1], args[2])
-                            response.ok = true
-                            response.ret = name
-                        else
-                            response.error = "GetProjectName requires 2 arguments"
-                            response.ok = false
-                        end
-                    
-                    elseif fname == "IsProjectDirty" then
-                        -- Check if project is dirty
-                        if #args >= 1 then
-                            local dirty = reaper.IsProjectDirty(args[1])
-                            response.ok = true
-                            response.ret = dirty
-                        else
-                            response.error = "IsProjectDirty requires 1 argument"
-                            response.ok = false
-                        end
-                    
                     elseif fname == "GetProjectNotes" then
-                        -- Get project notes
-                        if #args >= 1 then
-                            local notes = reaper.GetProjectNotes(args[1])
-                            response.ok = true
-                            response.ret = notes
-                        else
-                            response.error = "GetProjectNotes requires 1 argument"
-                            response.ok = false
-                        end
+                        local notes = reaper.GetSetProjectNotes(args[1] or 0, false, "")
+                        response.ok = true
+                        response.ret = notes or ""
                     
                     elseif fname == "SetProjectNotes" then
-                        -- Set project notes
-                        if #args >= 2 then
-                            reaper.SetProjectNotes(args[1], args[2])
+                        if args_n >= 2 then
+                            reaper.GetSetProjectNotes(args[1] or 0, true, tostring(args[2] or ""))
                             response.ok = true
                             response.ret = true
                         else
@@ -4255,14 +5498,47 @@ local function process_request()
                         end
                     
                     else
-                        -- Try generic function call
+                        -- Try generic function call with multi-return capture & smart index coercion
                         if reaper[fname] then
-                            local ok, result = pcall(reaper[fname], table.unpack(args))
-                            if ok then
+                            local packed = table.pack(pcall(reaper[fname], table.unpack(args, 1, args_n)))
+                            if not packed[1] and args_n >= 1 and type(args[1]) == "number" then
+                                local emsg = tostring(packed[2])
+                                if emsg:find("expected") then
+                                    local coerced = nil
+                                    if emsg:find("MediaTrack") then
+                                        coerced = resolve_track(args[1])
+                                    elseif emsg:find("MediaItem_Take") then
+                                        local it = reaper.GetMediaItem(0, args[1])
+                                        if it then coerced = reaper.GetActiveTake(it) end
+                                    elseif emsg:find("MediaItem") then
+                                        coerced = resolve_item(args[1])
+                                    end
+                                    if coerced then
+                                        args[1] = coerced
+                                        packed = table.pack(pcall(reaper[fname], table.unpack(args, 1, args_n)))
+                                    end
+                                end
+                            end
+                            if packed[1] then
                                 response.ok = true
-                                response.ret = result
+                                if fname == "PCM_Source_Destroy" or fname == "DestroyAudioAccessor" then
+                                    if type(args[1]) == "userdata" then
+                                        unregister_ptr_key(tostring(args[1]))
+                                    end
+                                end
+                                if packed.n <= 2 then
+                                    response.ret = packed[2]
+                                else
+                                    local multi = {}
+                                    local mn = packed.n - 1
+                                    for mi = 1, mn do
+                                        local mv = packed[mi + 1]
+                                        multi[mi] = (mv == nil) and JSON_NULL or mv
+                                    end
+                                    response.ret = json_array(multi, mn)
+                                end
                             else
-                                response.error = "Error calling " .. fname .. ": " .. tostring(result)
+                                response.error = "Error calling " .. fname .. ": " .. tostring(packed[2])
                             end
                         else
                             response.error = "Unknown function: " .. fname
@@ -4271,10 +5547,10 @@ local function process_request()
                     
                     -- Write response
                     local response_json = encode_json(response)
-                    reaper.ShowConsoleMsg("Sending response " .. i .. ": " .. response_json .. "\n")
+                    debug_log("Sending response " .. i .. ": " .. response_json .. "\n")
                     write_file(numbered_response_file, response_json)
+                    end
                 end
-            end
             end)
             
             if not ok then
@@ -4292,10 +5568,15 @@ end
 
 -- Main loop
 ensure_dir()
-reaper.ShowConsoleMsg("REAPER MCP Bridge (File-based, Full API) started\n")
+reaper.ShowConsoleMsg("REAPER MCP Bridge v" .. BRIDGE_VERSION .. " (gen " .. tostring(my_generation) .. ") started\n")
 reaper.ShowConsoleMsg("Bridge directory: " .. bridge_dir .. "\n")
 
 function main()
+    local cur_gen = tonumber(reaper.GetExtState(HEARTBEAT_SECTION, GENERATION_KEY))
+    if (cur_gen and cur_gen ~= my_generation) or reaper.GetExtState(HEARTBEAT_SECTION, STOP_KEY) == "1" then
+        reaper.ShowConsoleMsg("REAPER MCP Bridge gen " .. tostring(my_generation) .. " exiting cleanly\n")
+        return
+    end
     reaper.SetExtState(HEARTBEAT_SECTION, HEARTBEAT_KEY, tostring(reaper.time_precise()), false)
     process_request()
     reaper.defer(main)

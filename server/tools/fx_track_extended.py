@@ -45,7 +45,9 @@ async def track_fx_get_param_name(track_index: int, fx_index: int, param_index: 
     result = await bridge.call_lua("TrackFX_GetParamName", [track_handle, fx_index, param_index, ""])
     
     if result.get("ok"):
-        ret = result.get("ret", [])
+        ret = result.get("ret", "")
+        if isinstance(ret, str) and ret:
+            return f"Parameter {param_index}: {ret}"
         if isinstance(ret, list) and len(ret) >= 2:
             retval, param_name = ret[:2]
             if retval:
@@ -108,7 +110,9 @@ async def track_fx_get_preset(track_index: int, fx_index: int) -> str:
     result = await bridge.call_lua("TrackFX_GetPreset", [track_handle, fx_index, ""])
     
     if result.get("ok"):
-        ret = result.get("ret", [])
+        ret = result.get("ret", "")
+        if isinstance(ret, str) and ret:
+            return f"FX {fx_index} preset: {ret}"
         if isinstance(ret, list) and len(ret) >= 2:
             retval, preset_name = ret[:2]
             if retval:

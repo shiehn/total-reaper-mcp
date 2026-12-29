@@ -106,12 +106,18 @@ async def broadcast_script_message(message_type: str, data: str) -> str:
 # ============================================================================
 
 async def run_reascript(script_path: str) -> str:
-    """Run a ReaScript file"""
-    # Execute script using action
-    result = await bridge.call_lua("Main_OnCommand", [41824, 0])  # Script: Run ReaScript...
-    
-    # Note: This opens dialog - for direct execution would need different approach
-    return f"Script execution initiated for: {script_path}"
+    """Run a ReaScript Lua file non-interactively via ExecuteLua (or report unsupported extension)."""
+    if not script_path.lower().endswith(".lua"):
+        raise Exception(f"Only .lua ReaScript files can be executed non-interactively: {script_path}")
+    from pathlib import Path
+    p = Path(script_path).expanduser()
+    if not p.is_file():
+        raise Exception(f"Script file not found: {script_path}")
+    code = p.read_text(encoding="utf-8")
+    result = await bridge.call_lua("ExecuteLua", [code, f"Run script: {p.name}"])
+    if result.get("ok"):
+        return f"Executed ReaScript '{p.name}': {result.get('ret')}"
+    raise Exception(f"Failed to execute ReaScript '{p.name}': {result.get('error', 'Unknown error')}")
 
 
 async def get_script_path() -> str:

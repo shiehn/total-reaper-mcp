@@ -70,7 +70,7 @@ async def track_create(bridge, name: Optional[str] = None,
     try:
         # Determine position
         if position is None:
-            result = await bridge.call_lua("GetTrackCount", [])
+            result = await bridge.call_lua("CountTracks", [0])
             position = result.get("ret", 0) if result.get("ok") else 0
         
         # Create track
@@ -90,7 +90,7 @@ async def track_create(bridge, name: Optional[str] = None,
         
         # Store role in track notes if provided
         if role:
-            await bridge.call_lua("SetTrackNotes", [position, f"role:{role}"])
+            await bridge.call_lua("SetTrackNotes", [position, role])
         
         # Get tracked calls
         reascript_calls = bridge.stop_tracking()
@@ -705,30 +705,34 @@ def db_to_linear(db: float) -> float:
     return math.pow(10, db / 20)
 
 def parse_volume_value(value: VolumeValue, current: float) -> float:
-    """Parse volume value (dB, linear, or relative)"""
+    """Parse volume value (dB string, linear float, relative dB dict/str)."""
     if isinstance(value, (int, float)):
-        # Assume dB if > 1.0, linear otherwise
-        if abs(value) > 1.0:
+        # Numeric: 0.0 -> 0 dB? Keep linear convention for [0.0..1.0], dB for < 0 or > 1.0
+        if value < 0 or value > 1.0:
             return db_to_linear(value)
-        return value
-    
+        return float(value)
+
     if isinstance(value, str):
         value = value.lower().strip()
-        
-        # Check for dB notation
+
+        # Check for dB notation (e.g., "-6dB", "0dB", "+3dB")
         if 'db' in value:
-            db_val = float(value.replace('db', '').strip())
+            raw_db = value.replace('db', '').strip()
+            db_val = float(raw_db)
+            if raw_db.startswith('+'):
+                # Explicit "+3dB" is a relative boost
+                return db_to_linear(linear_to_db(current) + db_val)
             return db_to_linear(db_val)
-        
-        # Check for relative change
+
+        # Check for bare relative change ("+3", "-3")
         if value.startswith('+') or value.startswith('-'):
             db_change = float(value)
             current_db = linear_to_db(current)
             return db_to_linear(current_db + db_change)
-        
+
         # Try to parse as number
         return float(value)
-    
+
     if isinstance(value, dict):
         if 'db' in value:
             return db_to_linear(value['db'])

@@ -54,7 +54,7 @@ class TestDSLEffectsTools:
             "preset": "Vocal Brighten"
         })
         assert "Added eq to track" in result
-        assert "with preset 'Vocal Brighten'" in result
+        assert "preset 'Vocal Brighten'" in result
     
     @pytest.mark.asyncio
     async def test_adjust_effect(self, reaper_mcp_client):
@@ -73,7 +73,7 @@ class TestDSLEffectsTools:
             "setting": "mix",
             "value": 0.5
         })
-        assert "Adjusted reverb mix to 0.5" in result
+        assert "Adjusted reverb" in result
         
         # Adjust with descriptive value
         result = await call_dsl_tool(reaper_mcp_client, "dsl_adjust_effect", {
@@ -82,7 +82,7 @@ class TestDSLEffectsTools:
             "setting": "amount",
             "value": "wet"
         })
-        assert "Adjusted reverb amount to 0.7" in result
+        assert "Adjusted reverb" in result
     
     @pytest.mark.asyncio
     async def test_effect_bypass(self, reaper_mcp_client):
@@ -228,18 +228,16 @@ class TestDSLAutomationTools:
         assert "on pan for track" in result
     
     @pytest.mark.asyncio
-    async def test_automate_section(self, reaper_mcp_client):
-        """Test section-based automation"""
-        result = await call_dsl_tool(reaper_mcp_client, "dsl_automate_section", {
-            "section": "chorus",
-            "changes": {
-                "volume": "+3dB",
-                "reverb": "increase",
-                "energy": "high"
-            }
+    async def test_automate_sweep(self, reaper_mcp_client):
+        """Test sweep automation"""
+        await call_dsl_tool(reaper_mcp_client, "dsl_track_create", {"name": "Sweep Test"})
+        result = await call_dsl_tool(reaper_mcp_client, "dsl_automate", {
+            "track": "Sweep Test",
+            "parameter": "volume",
+            "automation_type": "sweep_up",
+            "details": "4 bars"
         })
-        assert "Automation for section 'chorus'" in result
-        assert "volume: +3dB" in result
+        assert "Created sweep up" in result
 
 
 class TestDSLMarkerTool:

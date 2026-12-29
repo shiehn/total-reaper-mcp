@@ -58,38 +58,50 @@ async def _find_fx_on_track(bridge, track_index: int, effect_name: str):
 
 
 async def _fuzzy_match_param(bridge, track_index: int, fx_index: int, setting: str):
-    """Find the best-matching parameter index for a setting name. Returns param index or None."""
-    num_result = await bridge.call_lua("TrackFX_GetNumParams", [track_index, fx_index])
-    if not num_result.get("ok"):
+    """Find the best-matching parameter index in ONE Lua call, with common audio synonyms."""
+    inspected = await bridge.call_lua("InspectTrackFX", [track_index, fx_index])
+    if not inspected.get("ok"):
         return None
-    param_count = num_result.get("ret", 0)
+    params = inspected.get("params", [])
+    if not params:
+        return None
 
-    setting_lower = setting.lower()
+    synonyms = {
+        "mix": ["mix", "wet", "blend", "dry/wet"],
+        "amount": ["amount", "wet", "depth", "gain"],
+        "cutoff": ["cutoff", "freq", "frequency"],
+        "resonance": ["resonance", "bandwidth", "q", "res"],
+        "threshold": ["threshold", "thresh"],
+        "room": ["room", "room size", "size"],
+    }
+    setting_lower = setting.lower().strip()
+    candidates = synonyms.get(setting_lower, [setting_lower])
+
+    # 1. Exact synonym match
+    for term in candidates:
+        for p in params:
+            if p.get("name", "").lower().strip() == term:
+                return p["index"]
+
+    # 2. Substring match across synonyms
+    for term in candidates:
+        for p in params:
+            pname = p.get("name", "").lower()
+            if term in pname or pname in term:
+                return p["index"]
+
+    # 3. Fuzzy ratio fallback
     best_index = None
     best_score = 0.0
+    for p in params:
+        pname = p.get("name", "").lower()
+        for term in candidates:
+            score = SequenceMatcher(None, term, pname).ratio()
+            if score > best_score:
+                best_score = score
+                best_index = p["index"]
 
-    for i in range(param_count):
-        name_result = await bridge.call_lua("TrackFX_GetParamName", [track_index, fx_index, i, "", 256])
-        if not name_result.get("ok"):
-            continue
-        param_name = name_result.get("ret", "")
-        param_lower = param_name.lower()
-
-        if setting_lower == param_lower:
-            return i
-
-        if setting_lower in param_lower or param_lower in setting_lower:
-            score = 0.85
-        else:
-            score = SequenceMatcher(None, setting_lower, param_lower).ratio()
-
-        if score > best_score:
-            best_score = score
-            best_index = i
-
-    if best_score >= 0.4:
-        return best_index
-    return None
+    return best_index if best_score >= 0.4 else None
 
 
 def register_dsl_tools(mcp):
@@ -123,9 +135,9 @@ def register_dsl_tools(mcp):
         if result.success and result.targets:
             from .resolvers import TrackRef
             track_info = result.targets[0]
-            # Get track GUID
-            guid_result = await bridge.call_lua("GetTrackGUID", [track_info['index']])
-            guid = guid_result.get('ret', '') if guid_result.get('ok') else ''
+            # Get track GUID via GetTrackInfo (takes integer track index)
+            ti_res = await bridge.call_lua("GetTrackInfo", [track_info['index']])
+            guid = (ti_res.get('info') or {}).get('guid', '') if ti_res.get('ok') else ''
             
             track_ref = TrackRef(
                 index=track_info['index'],
@@ -368,19 +380,17 @@ def register_dsl_tools(mcp):
     async def dsl_quantize(
         items: Union[str, Dict[str, Any]] = "selected",
         strength: float = 1.0,
-        grid: str = "1/16"
+        grid: str = "1/16",
+        target: Optional[Union[str, Dict[str, Any]]] = None
     ) -> str:
         """
         Fix timing and rhythm issues. Use for 'tighten up', 'on beat', 'fix timing', 'clean up rhythm', or making things more precise.
         
         Args:
-            items: Item selection - can be:
-                - "selected": Currently selected items
-                - "all": All items in project
-                - "last": Last referenced items
-                - Dict: {"track": "drums", "time": "8 bars"}
+            items: Item selection - "selected", "all", "last", a track name/ref, or Dict: {"track": "drums", "time": "8 bars"}
             strength: Quantization strength (0.0 to 1.0, default 1.0 = 100%)
             grid: Grid resolution ("1/4", "1/8", "1/16", "1/32", etc.)
+            target: Optional alias for `items`
             
         Examples:
             - "fix the timing"
@@ -388,7 +398,8 @@ def register_dsl_tools(mcp):
             - "tighten it up"
             - "make it on time"
         """
-        result = await item_quantize(bridge, items, strength, grid)
+        effective_items = target if target is not None else items
+        result = await item_quantize(bridge, effective_items, strength, grid)
         
         # If there\'s an error, raise an exception so MCP sets isError properly
         if not result.success:
@@ -593,7 +604,7 @@ def register_dsl_tools(mcp):
             if not tracks_result.get('ok'):
                 return "Failed to get track list"
             
-            tracks = tracks_result.get('ret', [])
+            tracks = tracks_result.get('tracks', [])
             if not tracks:
                 return "No tracks to delete"
             
@@ -601,7 +612,6 @@ def register_dsl_tools(mcp):
             deleted_count = 0
             for i in range(len(tracks) - 1, -1, -1):
                 try:
-                    # Call DeleteTrackByIndex which is more reliable than DeleteTrack
                     result = await bridge.call_lua("DeleteTrackByIndex", [i])
                     if result.get('ok'):
                         deleted_count += 1
@@ -609,8 +619,7 @@ def register_dsl_tools(mcp):
                     print(f"Failed to delete track {i}: {e}")
             
             # Clear context
-            dsl_context.tracks.clear()
-            dsl_context.last_track = None
+            reset_context()
             
             return f"Deleted {deleted_count} tracks"
             
@@ -700,10 +709,19 @@ def register_dsl_tools(mcp):
 
             target = None
             if name:
-                safe = "".join(c for c in name if c not in '/\\:*?"<>|').strip() or "Untitled"
-                if not safe.lower().endswith('.rpp'):
-                    safe += '.rpp'
-                target = safe if _os.path.isabs(safe) else _os.path.join(proj_dir, safe)
+                if _os.path.isabs(name):
+                    parent_dir = _os.path.dirname(name)
+                    base = _os.path.basename(name)
+                    safe_base = "".join(c for c in base if c not in '/\\:*?"<>|').strip() or "Untitled"
+                    if not safe_base.lower().endswith('.rpp'):
+                        safe_base += '.rpp'
+                    _os.makedirs(parent_dir, exist_ok=True)
+                    target = _os.path.join(parent_dir, safe_base)
+                else:
+                    safe = "".join(c for c in name if c not in '/\\:*?"<>|').strip() or "Untitled"
+                    if not safe.lower().endswith('.rpp'):
+                        safe += '.rpp'
+                    target = _os.path.join(proj_dir, safe)
             else:
                 # No name: reuse the current project's own file if it has one.
                 cur = await bridge.call_lua("EnumProjects", [-1, ""])
@@ -750,9 +768,8 @@ def register_dsl_tools(mcp):
                 if position.lower() in ["start", "beginning", "top"]:
                     pos_seconds = 0.0
                 elif position.lower() in ["end", "finish"]:
-                    # Get project length
-                    length_result = await get_project_length()
-                    pos_seconds = float(length_result.split()[0])
+                    length_res = await bridge.call_lua("GetProjectLength", [])
+                    pos_seconds = float(length_res.get("ret", 0.0)) if length_res.get("ok") else 0.0
                 else:
                     return f"Unknown position: {position}"
                     
@@ -760,8 +777,11 @@ def register_dsl_tools(mcp):
                 pos_seconds = float(position)
                 
             elif isinstance(position, dict) and "marker" in position:
-                # TODO: Implement marker navigation when available
-                return "Marker navigation not yet implemented"
+                m_res = await bridge.call_lua("FindMarker", [str(position["marker"])])
+                if m_res.get("ok") and m_res.get("found"):
+                    pos_seconds = float(m_res.get("position", 0.0))
+                else:
+                    return f"Marker '{position['marker']}' not found"
                 
             else:
                 return f"Invalid position format: {position}"
@@ -859,88 +879,35 @@ def register_dsl_tools(mcp):
                 return f"Created region '{name}' from {int(start) if start == int(start) else start} to {int(end) if end == int(end) else end} seconds"
                 
             elif action == "go_to":
-                from server.tools.markers import go_to_marker
-                
                 if not name:
                     raise ValueError("Marker name required for go_to action")
-                
-                # Find and go to the marker
-                await go_to_marker(0, False, name)  # 0=name search, False=not region
-                return f"Moved to marker '{name}'"
+                m_res = await bridge.call_lua("FindMarker", [name])
+                if m_res.get("ok") and m_res.get("found"):
+                    pos = float(m_res.get("position", 0.0))
+                    await bridge.call_lua("SetEditCurPos", [pos, True, False])
+                    return f"Moved to marker '{name}' at {pos:.2f}s"
+                return f"Marker '{name}' not found"
                 
             elif action == "delete":
-                return "Marker deletion not yet implemented"
+                if not name:
+                    raise ValueError("Marker name required for delete action")
+                cnt_res = await bridge.call_lua("CountProjectMarkers", [0])
+                total = (cnt_res.get("num_markers", 0) + cnt_res.get("num_regions", 0)) if cnt_res.get("ok") else 0
+                deleted = 0
+                for idx in range(total - 1, -1, -1):
+                    em = await bridge.call_lua("EnumProjectMarkers", [idx])
+                    if em.get("ok") and em.get("retval", 0) > 0 and not em.get("isrgn") and em.get("name") == name:
+                        await bridge.call_lua("DeleteProjectMarker", [0, em["markrgnindexnumber"], False])
+                        deleted += 1
+                if deleted:
+                    return f"Deleted marker '{name}'"
+                return f"Marker '{name}' not found"
                 
             else:
                 return f"Unknown marker action: {action}"
                 
         except Exception as e:
             return f"Failed to {action} marker: {str(e)}"
-    
-    # Generative AI Tools (Premium)
-    
-    @mcp.tool()
-    async def dsl_generate(
-        what: str,
-        style: Optional[str] = None
-    ) -> str:
-        """
-        Generate music using AI. Use when users ask to create, generate, or make any musical content.
-        
-        Args:
-            what: What to generate - "drums", "bass", "melody", "chords", "pad", etc.
-            style: Optional style descriptor - "funk", "jazz", "ambient", etc.
-            
-        Examples:
-            - "generate drums"
-            - "create a bassline"
-            - "make a jazz piano part"
-            - "generate an ambient pad"
-            - "create a melody"
-            - "make a beat"
-        """
-        # Premium feature stub
-        return "🔒 Premium Feature: AI generation requires authentication. Please log in to use generative features at https://signalsandsorcery.com/auth"
-    
-    @mcp.tool()
-    async def dsl_enhance(
-        target: Optional[str] = "selected"
-    ) -> str:
-        """
-        Enhance or humanize existing content using AI. Use for variations, humanization, or improvements.
-        
-        Args:
-            target: What to enhance - "selected" (default), "last", or track name/number
-            
-        Examples:
-            - "make it more interesting"
-            - "humanize this"
-            - "add variation"
-            - "make it less robotic"
-            - "enhance the drums"
-        """
-        # Premium feature stub
-        return "🔒 Premium Feature: AI enhancement requires authentication. Please log in to use generative features at https://signalsandsorcery.com/auth"
-    
-    @mcp.tool()
-    async def dsl_continue(
-        from_where: Optional[str] = "end"
-    ) -> str:
-        """
-        Continue or extend existing music using AI. Use when users want AI to continue their composition.
-        
-        Args:
-            from_where: Where to continue from - "end" (default), "cursor", or "selection"
-            
-        Examples:
-            - "continue this"
-            - "what comes next"
-            - "extend the melody"
-            - "keep going"
-            - "finish the song"
-        """
-        # Premium feature stub
-        return "🔒 Premium Feature: AI continuation requires authentication. Please log in to use generative features at https://signalsandsorcery.com/auth"
     
     # Editing Operations
     
@@ -960,28 +927,22 @@ def register_dsl_tools(mcp):
             - "split at playhead"
         """
         try:
-            from server.tools.transport import get_cursor_position
-            from server.tools.media_items import split_media_item, count_selected_media_items, get_selected_media_item
-            
-            # Get cursor position
-            cursor_result = await get_cursor_position()
-            cursor_pos = float(cursor_result.split()[0])
-            
-            # Split all selected items at cursor
-            count_result = await count_selected_media_items()
-            selected_count = int(count_result.split()[0])
-            
-            if selected_count == 0:
-                return "No items selected to split"
-            
-            for i in range(selected_count):
-                item_result = await get_selected_media_item(i)
-                # Extract item index from result
-                # TODO: Parse item handle properly
-                # For now, just return success message
-            
-            return f"Split {selected_count} items at cursor position"
-            
+            pos_val = None
+            if position is None or str(position).lower() == "cursor":
+                cur_res = await bridge.call_lua("GetCursorPosition", [])
+                pos_val = float(cur_res.get("ret", 0.0)) if cur_res.get("ok") else 0.0
+            else:
+                try:
+                    pos_val = float(position)
+                except ValueError:
+                    from .resolvers import resolve_time
+                    tref = await resolve_time(bridge, position)
+                    pos_val = tref.start
+            res = await bridge.call_lua("SplitItemsAtPosition", [pos_val, None])
+            if res.get("ok"):
+                splits = res.get("splits", 0)
+                return f"Split {splits} item(s) at {pos_val:.2f}s"
+            return f"Failed to split items: {res.get('error', 'unknown')}"
         except Exception as e:
             return f"Failed to split items: {str(e)}"
     
@@ -991,10 +952,10 @@ def register_dsl_tools(mcp):
         duration: Optional[float] = 0.1
     ) -> str:
         """
-        Add fades to selected items. Use for 'fade in', 'fade out', 'crossfade'.
+        Add fades to selected items (or all items if none selected). Use for 'fade in', 'fade out', 'crossfade'.
         
         Args:
-            type: Fade type - "in", "out", or "cross"
+            type: Fade type - "in", "out", "both", or "cross"
             duration: Fade duration in seconds (default 0.1)
             
         Examples:
@@ -1003,34 +964,21 @@ def register_dsl_tools(mcp):
             - "add a crossfade"
         """
         try:
-            from server.tools.core_api import execute_action
-            from server.tools.action_management import named_command_lookup
-            
-            if type.lower() in ["in", "fadein"]:
-                # Action: Item: Fade items in to cursor
-                action_result = await named_command_lookup("Item: Fade items in to cursor")
-                if action_result and "found" in action_result:
-                    # Extract command ID from result
-                    # For now, use known action ID
-                    await execute_action(40509)  # Item: Fade items in to cursor
-                    return f"Added fade in to selected items"
-                return "Fade in action not found"
-                
-            elif type.lower() in ["out", "fadeout"]:
-                # Action: Item: Fade items out from cursor
-                action_result = await named_command_lookup("Item: Fade items out from cursor")
-                if action_result and "found" in action_result:
-                    await execute_action(40510)  # Item: Fade items out from cursor
-                    return f"Added fade out to selected items"
-                return "Fade out action not found"
-                
-            elif type.lower() in ["cross", "crossfade"]:
-                # Action: Item: Crossfade items within selection
-                await execute_action(40916)  # Item: Crossfade items within selection
+            fade_type = type.lower()
+            if fade_type in ["in", "fadein"]:
+                res = await bridge.call_lua("FadeItems", ["in", float(duration or 0.1), None])
+                return f"Added {float(duration or 0.1):.2f}s fade in to {res.get('items_updated', 0)} item(s)"
+            elif fade_type in ["out", "fadeout"]:
+                res = await bridge.call_lua("FadeItems", ["out", float(duration or 0.1), None])
+                return f"Added {float(duration or 0.1):.2f}s fade out to {res.get('items_updated', 0)} item(s)"
+            elif fade_type == "both":
+                res = await bridge.call_lua("FadeItems", ["both", float(duration or 0.1), None])
+                return f"Added {float(duration or 0.1):.2f}s fade in/out to {res.get('items_updated', 0)} item(s)"
+            elif fade_type in ["cross", "crossfade"]:
+                await bridge.call_lua("Main_OnCommand", [40916, 0])  # Item: Crossfade items within selection
                 return "Added crossfade to selected items"
             else:
                 return f"Unknown fade type: {type}"
-                
         except Exception as e:
             return f"Failed to add fade: {str(e)}"
     
@@ -1050,12 +998,52 @@ def register_dsl_tools(mcp):
             - "normalize to 0dB"
         """
         try:
-            from server.tools.core_api import execute_action
-            
-            # Action: Item: Normalize items
-            await execute_action(40108)  # Item: Normalize items
-            return "Normalized selected items"
-            
+            track_idx_expr = "nil"
+            if target and str(target).lower() not in ("selected", "all"):
+                from .resolvers import resolve_track
+                rt = await resolve_track(bridge, target)
+                track_idx_expr = str(rt.index)
+            select_all_expr = "true" if (target and str(target).lower() == "all") else "false"
+            lua_code = f"""
+            local target_track_idx = {track_idx_expr}
+            local select_all = {select_all_expr}
+            if target_track_idx ~= nil then
+                reaper.Main_OnCommand(40289, 0) -- unselect all items
+                local tr = reaper.GetTrack(0, target_track_idx)
+                if tr then
+                    for i = 0, reaper.CountTrackMediaItems(tr) - 1 do
+                        reaper.SetMediaItemSelected(reaper.GetTrackMediaItem(tr, i), true)
+                    end
+                end
+            elseif select_all then
+                reaper.Main_OnCommand(40182, 0) -- select all items
+            end
+            local to_unselect = {{}}
+            local audio_count = 0
+            for i = 0, reaper.CountSelectedMediaItems(0) - 1 do
+                local it = reaper.GetSelectedMediaItem(0, i)
+                local take = it and reaper.GetActiveTake(it)
+                if not take or reaper.TakeIsMIDI(take) or not reaper.GetMediaItemTake_Source(take) then
+                    to_unselect[#to_unselect + 1] = it
+                else
+                    audio_count = audio_count + 1
+                end
+            end
+            for _, it in ipairs(to_unselect) do
+                reaper.SetMediaItemSelected(it, false)
+            end
+            if audio_count > 0 then
+                reaper.Main_OnCommand(40108, 0) -- Item: Normalize items
+            end
+            return audio_count
+            """
+            res = await bridge.call_lua("ExecuteLua", [lua_code, "dsl_normalize"])
+            if not res.get("ok"):
+                return f"Failed to normalize: {res.get('error', 'unknown')}"
+            n = int(res.get("ret", 0) or 0)
+            if n == 0:
+                return "Normalized 0 audio items (MIDI/empty items skipped)"
+            return f"Normalized {n} selected audio item(s)"
         except Exception as e:
             return f"Failed to normalize: {str(e)}"
     
@@ -1067,7 +1055,7 @@ def register_dsl_tools(mcp):
         Reverse audio. Use for 'reverse', 'play backwards', 'flip audio'.
         
         Args:
-            target: What to reverse - "selected" or track reference
+            target: What to reverse - "selected", "all", or track reference
             
         Examples:
             - "reverse this"
@@ -1075,12 +1063,52 @@ def register_dsl_tools(mcp):
             - "flip the audio"
         """
         try:
-            from server.tools.core_api import execute_action
-            
-            # Action: Item: Reverse items as new take
-            await execute_action(41051)  # Item: Reverse items as new take
-            return "Reversed selected audio items"
-            
+            track_idx_expr = "nil"
+            if target and str(target).lower() not in ("selected", "all"):
+                from .resolvers import resolve_track
+                rt = await resolve_track(bridge, target)
+                track_idx_expr = str(rt.index)
+            select_all_expr = "true" if (target and str(target).lower() == "all") else "false"
+            lua_code = f"""
+            local target_track_idx = {track_idx_expr}
+            local select_all = {select_all_expr}
+            if target_track_idx ~= nil then
+                reaper.Main_OnCommand(40289, 0) -- unselect all items
+                local tr = reaper.GetTrack(0, target_track_idx)
+                if tr then
+                    for i = 0, reaper.CountTrackMediaItems(tr) - 1 do
+                        reaper.SetMediaItemSelected(reaper.GetTrackMediaItem(tr, i), true)
+                    end
+                end
+            elseif select_all then
+                reaper.Main_OnCommand(40182, 0) -- select all items
+            end
+            local to_unselect = {{}}
+            local audio_count = 0
+            for i = 0, reaper.CountSelectedMediaItems(0) - 1 do
+                local it = reaper.GetSelectedMediaItem(0, i)
+                local take = it and reaper.GetActiveTake(it)
+                if not take or reaper.TakeIsMIDI(take) or not reaper.GetMediaItemTake_Source(take) then
+                    to_unselect[#to_unselect + 1] = it
+                else
+                    audio_count = audio_count + 1
+                end
+            end
+            for _, it in ipairs(to_unselect) do
+                reaper.SetMediaItemSelected(it, false)
+            end
+            if audio_count > 0 then
+                reaper.Main_OnCommand(41051, 0) -- Item: Reverse items as new take
+            end
+            return audio_count
+            """
+            res = await bridge.call_lua("ExecuteLua", [lua_code, "dsl_reverse"])
+            if not res.get("ok"):
+                return f"Failed to reverse audio: {res.get('error', 'unknown')}"
+            n = int(res.get("ret", 0) or 0)
+            if n == 0:
+                return "Reversed 0 audio items (MIDI/empty items skipped)"
+            return f"Reversed {n} selected audio item(s)"
         except Exception as e:
             return f"Failed to reverse audio: {str(e)}"
     
@@ -1133,17 +1161,13 @@ def register_dsl_tools(mcp):
         """
         try:
             from .resolvers import resolve_track
-            from server.tools.tracks import set_track_selected
-            from server.tools.core_api import execute_action
-            
             resolved_track = await resolve_track(bridge, track)
             track_index = resolved_track.index
             
-            # Select the track to duplicate
-            await set_track_selected(track_index, True)
-            
-            # Action: Track: Duplicate tracks
-            await execute_action(40062)  # Track: Duplicate tracks
+            # Unselect all tracks first so only the target track is duplicated
+            await bridge.call_lua("Main_OnCommand", [40297, 0])
+            await bridge.call_lua("SetTrackSelected", [track_index, True])
+            await bridge.call_lua("Main_OnCommand", [40062, 0])  # Track: Duplicate tracks
             
             return f"Duplicated track {track_index + 1}"
             
@@ -1212,27 +1236,26 @@ def register_dsl_tools(mcp):
             resolved_track = await resolve_track(bridge, track)
             track_index = resolved_track.index
             
-            # Map color names to RGB values
-            color_map = {
-                "red": 0xFF0000,
-                "green": 0x00FF00,
-                "blue": 0x0000FF,
-                "yellow": 0xFFFF00,
-                "purple": 0xFF00FF,
-                "orange": 0xFF8000,
-                "cyan": 0x00FFFF,
-                "pink": 0xFF80FF,
-                "white": 0xFFFFFF,
-                "black": 0x000000,
-                "gray": 0x808080,
-                "grey": 0x808080
+            color_rgb_map = {
+                "red": (255, 0, 0),
+                "green": (0, 200, 80),
+                "blue": (0, 120, 255),
+                "yellow": (255, 220, 0),
+                "purple": (170, 0, 255),
+                "orange": (255, 128, 0),
+                "cyan": (0, 220, 220),
+                "pink": (255, 105, 180),
+                "white": (255, 255, 255),
+                "black": (20, 20, 20),
+                "gray": (128, 128, 128),
+                "grey": (128, 128, 128),
             }
-            
-            color_value = color_map.get(color.lower(), 0xFF0000)  # Default to red
-            result = await set_track_color(track_index, color_value)
+            r, g, b = color_rgb_map.get(color.lower(), (255, 0, 0))
+            res = await bridge.call_lua("SetTrackColorRGB", [track_index, r, g, b])
+            if not res.get("ok"):
+                return f"Failed to color track: {res.get('error', 'unknown')}"
             
             dsl_context.update_track(resolved_track)
-            
             return f"Colored track {track_index + 1} {color}"
             
         except Exception as e:
@@ -1256,16 +1279,28 @@ def register_dsl_tools(mcp):
             - "organize into groups"
         """
         try:
-            from server.tools.core_api import execute_action
-            
-            # For now, use action to group selected tracks
-            # Action: Track: Insert new track
-            await execute_action(40001)  # Insert new track
-            # Action: Track: Make folder from selected tracks
-            await execute_action(40876)  # Track: Make folder from selected tracks
-            
-            return f"Grouped tracks into folder"
-            
+            from .resolvers import resolve_track
+            indices = []
+            if tracks:
+                for t in tracks:
+                    rt = await resolve_track(bridge, t)
+                    indices.append(rt.index)
+            else:
+                all_res = await bridge.call_lua("GetAllTracksInfo", [])
+                all_tracks = all_res.get("tracks", []) if all_res.get("ok") else []
+                for info in all_tracks:
+                    sel_res = await bridge.call_lua("GetMediaTrackInfo_Value", [info["index"], "I_SELECTED"])
+                    if sel_res.get("ok") and sel_res.get("ret", 0) > 0:
+                        indices.append(info["index"])
+                if not indices and all_tracks:
+                    indices = [info["index"] for info in all_tracks]
+            if not indices:
+                return "No tracks specified or selected to group"
+            res = await bridge.call_lua("GroupTracksIntoFolder", [indices, name or "Group"])
+            if res.get("ok"):
+                folder_name = res.get("folder_name", name or "Group")
+                return f"Grouped tracks into folder '{folder_name}' ({len(indices)} tracks, track {res.get('folder_track_index', 0) + 1})"
+            return f"Failed to group tracks: {res.get('error', 'unknown')}"
         except Exception as e:
             return f"Failed to group tracks: {str(e)}"
     
@@ -1295,29 +1330,44 @@ def register_dsl_tools(mcp):
         try:
             if action == "create":
                 from server.tools.markers import add_project_marker
-                from server.tools.time_selection import get_time_selection
-                
+
                 # Get current time selection if positions not specified
                 if start is None or end is None:
-                    sel_result = await get_time_selection()
-                    # Parse selection result
-                    # For now, use default positions
-                    if start is None:
-                        start = 0.0
-                    if end is None:
-                        end = 10.0
-                
-                # Default name if not specified
+                    ts_res = await bridge.call_lua("GetTimeSelection", [])
+                    sel_start = float(ts_res.get("start", 0.0)) if ts_res.get("ok") else 0.0
+                    sel_end = float(ts_res.get("end", 0.0)) if ts_res.get("ok") else 0.0
+                    if sel_end > sel_start:
+                        if start is None:
+                            start = sel_start
+                        if end is None:
+                            end = sel_end
+                    else:
+                        if start is None:
+                            start = 0.0
+                        if end is None:
+                            end = start + 10.0
+
                 if not name:
                     name = f"Region {int(start)}-{int(end)}"
-                
-                # Default color (blue)
-                color = 0x0000FF
-                
-                # add_project_marker(is_region=True for regions)
-                result = await add_project_marker(True, start, name, end, color, False)
+
+                await add_project_marker(True, start, name, end)
                 return f"Created region '{name}' from {start:.1f} to {end:.1f} seconds"
-                
+
+            elif action == "delete":
+                if not name:
+                    return "Region name required for delete action"
+                cnt_res = await bridge.call_lua("CountProjectMarkers", [0])
+                total = (cnt_res.get("num_markers", 0) + cnt_res.get("num_regions", 0)) if cnt_res.get("ok") else 0
+                deleted = 0
+                for idx in range(total - 1, -1, -1):
+                    em = await bridge.call_lua("EnumProjectMarkers", [idx])
+                    if em.get("ok") and em.get("retval", 0) > 0 and em.get("isrgn") and em.get("name") == name:
+                        await bridge.call_lua("DeleteProjectMarker", [0, em["markrgnindexnumber"], True])
+                        deleted += 1
+                if deleted:
+                    return f"Deleted region '{name}'"
+                return f"Region '{name}' not found"
+
             else:
                 return f"Region action '{action}' not yet implemented"
                 
@@ -1354,11 +1404,18 @@ def register_dsl_tools(mcp):
             dest = await resolve_track(bridge, to_track)
             
             result = await create_track_send(source.index, dest.index)
+            import re as _re
+            match = _re.search(r'send index: (\d+)', result)
+            if match and amount is not None:
+                send_idx = int(match.group(1))
+                gain = math.pow(10.0, float(amount) / 20.0)
+                await bridge.call_lua("SetTrackSendInfo_Value", [source.index, 0, send_idx, "D_VOL", gain])
             
             # Update context
             dsl_context.update_track(source)
             
-            return f"Created send from track {source.index + 1} to track {dest.index + 1}"
+            db_str = f" at {float(amount):+.1f} dB" if amount else ""
+            return f"Created send from track {source.index + 1} to track {dest.index + 1}{db_str}"
             
         except Exception as e:
             return f"Failed to create send: {str(e)}"
@@ -1391,7 +1448,17 @@ def register_dsl_tools(mcp):
             dsl_context.update_track(resolved_track)
             
             # Apply preset if specified
-            preset_msg = f" with preset '{preset}'" if preset else ""
+            preset_msg = ""
+            if preset:
+                fx_idx = await _find_fx_on_track(bridge, track_index, fx_name)
+                if fx_idx is not None:
+                    pr = await bridge.call_lua("TrackFX_SetPreset", [track_index, fx_idx, preset])
+                    if pr.get("ok") and pr.get("ret"):
+                        preset_msg = f" with preset '{preset}'"
+                    else:
+                        preset_msg = f" (preset '{preset}' not found)"
+                else:
+                    preset_msg = f" (could not locate FX to apply preset '{preset}')"
             
             return f"Added {effect} to track {track_index + 1}{preset_msg}"
             
@@ -1568,35 +1635,36 @@ def register_dsl_tools(mcp):
             from .resolvers import resolve_track, resolve_tracks_pattern
             from server.tools.routing_sends import create_track_send
             
+            # Resolve source tracks BEFORE creating the bus so the bus can never match itself
+            if isinstance(source_tracks, str):
+                if source_tracks.startswith('all '):
+                    tracks = await resolve_tracks_pattern(bridge, source_tracks)
+                else:
+                    tracks = [await resolve_track(bridge, source_tracks)]
+            else:
+                tracks = []
+                for t in source_tracks:
+                    tracks.append(await resolve_track(bridge, t))
+
             # Create the bus track
-            bus_result = await dsl_track_create(name)
+            await dsl_track_create(name)
             bus_track = dsl_context.last_track
             
             if not bus_track:
                 return "Failed to create bus track"
             
-            # Resolve source tracks
-            if isinstance(source_tracks, str):
-                if source_tracks.startswith('all '):
-                    # Pattern matching
-                    tracks = await resolve_tracks_pattern(bridge, source_tracks)
-                else:
-                    # Single track
-                    tracks = [await resolve_track(bridge, source_tracks)]
-            else:
-                # List of tracks
-                tracks = []
-                for t in source_tracks:
-                    tracks.append(await resolve_track(bridge, t))
-            
-            # Route all tracks to the bus
+            # Route source tracks to the bus (guarding against self-sends) and disable direct master send
             routed = []
+            errors = []
             for track in tracks:
+                if track.index == bus_track.index or (track.guid and bus_track.guid and track.guid == bus_track.guid):
+                    continue
                 try:
                     await create_track_send(track.index, bus_track.index)
+                    await bridge.call_lua("SetMediaTrackInfo_Value", [track.index, "B_MAINSEND", 0])
                     routed.append(track.name)
-                except:
-                    pass
+                except Exception as route_err:
+                    errors.append(f"{track.name}: {route_err}")
             
             # Add effect if specified
             effect_msg = ""
@@ -1604,10 +1672,12 @@ def register_dsl_tools(mcp):
                 try:
                     await dsl_add_effect(bus_track.index, add_effect)
                     effect_msg = f" with {add_effect}"
-                except:
-                    pass
+                except Exception as fx_err:
+                    effect_msg = f" (failed to add {add_effect}: {fx_err})"
             
-            return f"Created {name} bus{effect_msg}, routed {len(routed)} tracks: {', '.join(routed)}"
+            err_msg = f" (errors: {'; '.join(errors)})" if errors else ""
+            bus_label = name if name.lower().endswith("bus") else f"{name} bus"
+            return f"Created {bus_label}{effect_msg}, routed {len(routed)} tracks: {', '.join(routed)}{err_msg}"
             
         except Exception as e:
             return f"Failed to create bus: {str(e)}"
@@ -1663,47 +1733,34 @@ def register_dsl_tools(mcp):
                     # Assuming 4/4 time
                     duration = (bars * 4 * 60) / tempo
             
-            # Create automation points based on type
+            # Create automation points in a single atomic batch call
             if automation_type == 'fade_in':
-                await insert_envelope_point(track_index, envelope_name, current_time, 0.0)
-                await insert_envelope_point(track_index, envelope_name, current_time + duration, 1.0)
+                pts = [{"time": current_time, "value": 0.0}, {"time": current_time + duration, "value": 1.0}]
                 msg = f"Created fade in over {duration:.1f} seconds"
             elif automation_type == 'fade_out':
-                await insert_envelope_point(track_index, envelope_name, current_time, 1.0)
-                await insert_envelope_point(track_index, envelope_name, current_time + duration, 0.0)
+                pts = [{"time": current_time, "value": 1.0}, {"time": current_time + duration, "value": 0.0}]
                 msg = f"Created fade out over {duration:.1f} seconds"
             elif automation_type == 'pan_sweep':
-                await insert_envelope_point(track_index, envelope_name, current_time, -1.0)
-                await insert_envelope_point(track_index, envelope_name, current_time + duration, 1.0)
+                pts = [{"time": current_time, "value": -1.0}, {"time": current_time + duration, "value": 1.0}]
                 msg = f"Created pan sweep over {duration:.1f} seconds"
+            elif automation_type == 'sweep_up':
+                pts = [{"time": current_time, "value": 0.0}, {"time": current_time + duration, "value": 1.0}]
+                msg = f"Created sweep up over {duration:.1f} seconds"
+            elif automation_type == 'sweep_down':
+                pts = [{"time": current_time, "value": 1.0}, {"time": current_time + duration, "value": 0.0}]
+                msg = f"Created sweep down over {duration:.1f} seconds"
             else:
+                pts = [{"time": current_time, "value": 1.0}]
                 msg = f"Created {automation_type} automation"
+
+            batch_res = await bridge.call_lua("InsertEnvelopePointsBatch", [track_index, envelope_name, pts, False])
+            if not batch_res.get("ok"):
+                return f"Failed to create automation: {batch_res.get('error', 'unknown')}"
             
             return f"{msg} on {parameter} for track {track_index + 1}"
             
         except Exception as e:
             return f"Failed to create automation: {str(e)}"
-    
-    @mcp.tool()
-    async def dsl_automate_section(
-        section: str,
-        changes: Dict[str, Any]
-    ) -> str:
-        """
-        Apply automation to a section. Use for 'increase energy in chorus', 'duck everything in verse',
-        'make bridge quieter', 'automate buildup'. Section can be time range or marker name.
-        """
-        try:
-            # This is a complex operation that would need marker parsing
-            # For now, provide a helpful response
-            section_desc = f"section '{section}'"
-            changes_desc = ", ".join([f"{k}: {v}" for k, v in changes.items()])
-            
-            return f"Automation for {section_desc} with changes: {changes_desc} - requires manual setup"
-            
-        except Exception as e:
-            return f"Failed to automate section: {str(e)}"
-    
     
     # Item Copy/Paste Tools
 
@@ -1750,7 +1807,5 @@ def register_dsl_tools(mcp):
         except Exception as e:
             return f"Failed to copy/paste items: {str(e)}"
 
-    # Count registered tools
-    tool_count = 47
-
-    return tool_count
+    # Count registered tools dynamically
+    return len([t for t in mcp._tool_manager.list_tools() if t.name.startswith("dsl_")])

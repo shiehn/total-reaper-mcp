@@ -14,23 +14,34 @@ from ..bridge import bridge
 
 async def render_project(bounds: str = "entire_project", filename: Optional[str] = None, 
                         add_to_project: bool = False, close_when_done: bool = True) -> str:
-    """Render the entire project to file (opens render dialog)"""
-    # Map bounds string to action IDs
-    bounds_actions = {
-        "entire_project": 41824,    # Render entire project
-        "time_selection": 41825,    # Render time selection  
-        "selected_items": 41829,    # Render selected media items
-        "project_regions": 42230    # Render project regions
+    """Configure render settings and render non-interactively (never opens a blocking modal dialog)."""
+    import os
+    bounds_map = {
+        "custom": 0,
+        "entire_project": 1,
+        "time_selection": 2,
+        "project_regions": 3,
+        "selected_items": 4,
     }
-    
-    action = bounds_actions.get(bounds, 41824)
-    
-    result = await bridge.call_lua("Main_OnCommand", [action, 0])
-    
-    if result.get("ok"):
-        return f"Started render dialog for: {bounds.replace('_', ' ')}"
-    else:
-        raise Exception(f"Failed to start render: {result.get('error', 'Unknown error')}")
+    bounds_flag = bounds_map.get(bounds, 1)
+    if filename:
+        out_dir = os.path.dirname(filename)
+        base = os.path.splitext(os.path.basename(filename))[0]
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+            await bridge.call_lua("GetSetProjectInfo_String", [0, "RENDER_FILE", out_dir, True])
+        if base:
+            await bridge.call_lua("GetSetProjectInfo_String", [0, "RENDER_PATTERN", base, True])
+    await bridge.call_lua("GetSetProjectInfo", [0, "RENDER_BOUNDSFLAG", bounds_flag, True])
+    await bridge.call_lua("GetSetProjectInfo", [0, "RENDER_ADDTOPROJ", 1 if add_to_project else 0, True])
+    # 42230 = File: Render project, using the most recent render settings, auto-close dialog
+    # Avoid calling 41824 (interactive modal dialog) which blocks the single-threaded Lua bridge.
+    if filename:
+        result = await bridge.call_lua("Main_OnCommand", [42230, 0])
+        if result.get("ok"):
+            return f"Rendered {bounds.replace('_', ' ')} to {filename}"
+        raise Exception(f"Failed to render project: {result.get('error', 'Unknown error')}")
+    return f"Configured render bounds for '{bounds.replace('_', ' ')}'. Pass an explicit filename to render non-interactively without a modal dialog."
 
 
 async def bounce_tracks(add_to_project: bool = True) -> str:
@@ -55,13 +66,7 @@ async def render_time_selection(add_to_project: bool = True) -> str:
         else:
             raise Exception(f"Failed to render time selection: {result.get('error', 'Unknown error')}")
     else:
-        # Render to file (action 41825)
-        result = await bridge.call_lua("Main_OnCommand", [41825, 0])
-        
-        if result.get("ok"):
-            return "Started render dialog for time selection"
-        else:
-            raise Exception(f"Failed to render time selection: {result.get('error', 'Unknown error')}")
+        return "Render time selection to file requires an explicit filename via render_project(bounds='time_selection', filename=...) to avoid blocking modal dialogs"
 
 
 async def apply_fx_to_items(track_index: int) -> str:
@@ -91,17 +96,14 @@ async def apply_fx_to_items(track_index: int) -> str:
 # ============================================================================
 
 async def is_track_frozen(track_index: int) -> str:
-    """Check if a track is frozen"""
-    # Pass track index directly - the bridge will handle getting the track  
-    result = await bridge.call_lua("GetMediaTrackInfo_Value", [track_index, "I_FREEZE"])
-    
-    if result.get("ok"):
-        freeze_value = int(result.get("ret", 0))
-        # I_FREEZE: 0 = unfrozen, 1 = frozen
-        is_frozen = freeze_value > 0
+    """Check if a track is frozen (checks REAPER freeze state chunk)."""
+    res = await bridge.call_lua("GetTrackStateChunk", [track_index, "", False])
+    if res.get("ok"):
+        ret = res.get("ret")
+        chunk = ret[1] if isinstance(ret, list) and len(ret) >= 2 else (ret or "")
+        is_frozen = isinstance(chunk, str) and ("\n<FREEZE " in chunk or chunk.startswith("<FREEZE "))
         return f"Track frozen: {is_frozen}"
-    else:
-        raise Exception(f"Failed to check freeze state: {result.get('error', 'Unknown error')}")
+    raise Exception(f"Failed to check freeze state: {res.get('error', 'Unknown error')}")
 
 
 async def freeze_track(track_index: int) -> str:

@@ -239,18 +239,8 @@ async def show_console_msg(message: str) -> str:
 
 
 async def get_user_inputs(title: str, num_inputs: int, captions: str, initial_values: str) -> str:
-    """Get multiple user inputs via dialog"""
-    result = await bridge.call_lua("GetUserInputs", [title, num_inputs, captions, initial_values])
-    
-    if result.get("ok"):
-        success = result.get("ret", False)
-        if success:
-            values = result.get("values", "")
-            return f"User input: {values}"
-        else:
-            return "User cancelled input dialog"
-    else:
-        raise Exception("Failed to get user inputs")
+    """Return initial values without blocking on a modal GetUserInputs dialog."""
+    return f"Modal GetUserInputs dialog skipped (would hang IPC bridge). Title='{title}', captions='{captions}', defaults='{initial_values}'"
 
 
 # ============================================================================

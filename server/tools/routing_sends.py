@@ -13,23 +13,30 @@ from ..bridge import bridge
 # Track Send Management (12 tools)
 # ============================================================================
 
+def _normalize_send_category(category: int) -> Tuple[int, str, str]:
+    """Map caller category (0=send, 1 or -1=receive, 2=hw output) to REAPER API category."""
+    if category == 0:
+        return 0, "sends", "Send"
+    if category in (1, -1):
+        return -1, "receives", "Receive"
+    if category == 2:
+        return 1, "hardware outputs", "Hardware output"
+    return category, f"category {category}", f"Category {category}"
+
+
 async def get_track_num_sends(track_index: int, category: int = 0) -> str:
     """Get number of sends/receives/hardware outputs on track"""
-    # Category: 0=sends, 1=receives, 2=hardware outputs
-    # Get track
+    reaper_cat, plural_name, _ = _normalize_send_category(category)
     track_result = await bridge.call_lua("GetTrack", [0, track_index])
     if not track_result.get("ok") or not track_result.get("ret"):
         raise Exception(f"Failed to find track at index {track_index}")
-    
+
     track_handle = track_result.get("ret")
-    
-    # Get send count
-    result = await bridge.call_lua("GetTrackNumSends", [track_handle, category])
-    
+    result = await bridge.call_lua("GetTrackNumSends", [track_handle, reaper_cat])
+
     if result.get("ok"):
         count = result.get("ret", 0)
-        category_name = ["sends", "receives", "hardware outputs"][category]
-        return f"Track has {count} {category_name}"
+        return f"Track has {count} {plural_name}"
     else:
         raise Exception(f"Failed to get send count: {result.get('error', 'Unknown error')}")
 
@@ -60,24 +67,20 @@ async def create_track_send(src_track_index: int, dst_track_index: int) -> str:
 
 async def remove_track_send(track_index: int, category: int, send_index: int) -> str:
     """Remove a send/receive/hardware output from track"""
-    # Category: 0=sends, 1=receives, 2=hardware outputs
-    # Get track
+    reaper_cat, _, singular_name = _normalize_send_category(category)
     track_result = await bridge.call_lua("GetTrack", [0, track_index])
     if not track_result.get("ok") or not track_result.get("ret"):
         raise Exception(f"Failed to find track at index {track_index}")
-    
+
     track_handle = track_result.get("ret")
-    
-    # Remove send
-    result = await bridge.call_lua("RemoveTrackSend", [track_handle, category, send_index])
-    
+    result = await bridge.call_lua("RemoveTrackSend", [track_handle, reaper_cat, send_index])
+
     if result.get("ok"):
         success = result.get("ret", False)
         if success:
-            category_name = ["send", "receive", "hardware output"][category]
-            return f"Removed {category_name} {send_index} from track {track_index}"
+            return f"Removed {singular_name.lower()} {send_index} from track {track_index}"
         else:
-            return f"Failed to remove send/receive"
+            return "Failed to remove send/receive"
     else:
         raise Exception(f"Failed to remove send: {result.get('error', 'Unknown error')}")
 
@@ -130,44 +133,38 @@ async def get_track_receive_name(track_index: int, receive_index: int) -> str:
 
 async def get_track_send_info_value(track_index: int, category: int, send_index: int, param_name: str) -> str:
     """Get send/receive/hardware output parameter value"""
-    # Get track
+    reaper_cat, _, category_name = _normalize_send_category(category)
     track_result = await bridge.call_lua("GetTrack", [0, track_index])
     if not track_result.get("ok") or not track_result.get("ret"):
         raise Exception(f"Failed to find track at index {track_index}")
-    
+
     track_handle = track_result.get("ret")
-    
-    # Get send info
-    result = await bridge.call_lua("GetTrackSendInfo_Value", [track_handle, category, send_index, param_name])
-    
+    result = await bridge.call_lua("GetTrackSendInfo_Value", [track_handle, reaper_cat, send_index, param_name])
+
     if result.get("ok"):
         value = result.get("ret", 0.0)
-        category_name = ["Send", "Receive", "Hardware output"][category]
         return f"{category_name} {send_index} {param_name}: {value}"
     else:
         raise Exception(f"Failed to get send info: {result.get('error', 'Unknown error')}")
 
 
-async def set_track_send_info_value(track_index: int, category: int, send_index: int, 
+async def set_track_send_info_value(track_index: int, category: int, send_index: int,
                                    param_name: str, value: float) -> str:
     """Set send/receive/hardware output parameter value"""
-    # Get track
+    reaper_cat, _, category_name = _normalize_send_category(category)
     track_result = await bridge.call_lua("GetTrack", [0, track_index])
     if not track_result.get("ok") or not track_result.get("ret"):
         raise Exception(f"Failed to find track at index {track_index}")
-    
+
     track_handle = track_result.get("ret")
-    
-    # Set send info
-    result = await bridge.call_lua("SetTrackSendInfo_Value", [track_handle, category, send_index, param_name, value])
-    
+    result = await bridge.call_lua("SetTrackSendInfo_Value", [track_handle, reaper_cat, send_index, param_name, value])
+
     if result.get("ok"):
         success = result.get("ret", False)
         if success:
-            category_name = ["Send", "Receive", "Hardware output"][category]
             return f"Set {category_name} {send_index} {param_name} to {value}"
         else:
-            return f"Failed to set send parameter"
+            return "Failed to set send parameter"
     else:
         raise Exception(f"Failed to set send info: {result.get('error', 'Unknown error')}")
 
@@ -175,25 +172,21 @@ async def set_track_send_info_value(track_index: int, category: int, send_index:
 async def get_set_track_send_info_string(track_index: int, category: int, send_index: int,
                                         param_name: str, value: str = "", set_value: bool = False) -> str:
     """Get or set send/receive/hardware output string parameter"""
-    # Get track
+    reaper_cat, _, category_name = _normalize_send_category(category)
     track_result = await bridge.call_lua("GetTrack", [0, track_index])
     if not track_result.get("ok") or not track_result.get("ret"):
         raise Exception(f"Failed to find track at index {track_index}")
-    
+
     track_handle = track_result.get("ret")
-    
-    # Get/set send string info
     result = await bridge.call_lua("GetSetTrackSendInfo_String", [
-        track_handle, category, send_index, param_name, value, set_value
+        track_handle, reaper_cat, send_index, param_name, value, set_value
     ])
-    
+
     if result.get("ok"):
         if set_value:
-            category_name = ["Send", "Receive", "Hardware output"][category]
             return f"Set {category_name} {send_index} {param_name} to: {value}"
         else:
             info_value = result.get("ret", "")
-            category_name = ["Send", "Receive", "Hardware output"][category]
             return f"{category_name} {send_index} {param_name}: {info_value if info_value else '(not set)'}"
     else:
         raise Exception(f"Failed to get/set send string info: {result.get('error', 'Unknown error')}")
@@ -340,15 +333,13 @@ async def get_send_destination_track(src_track_index: int, send_index: int) -> s
     if result.get("ok"):
         dest_track = result.get("ret")
         if dest_track:
-            # Get destination track name
             name_result = await bridge.call_lua("GetTrackName", [dest_track])
-            if name_result.get("ok") and isinstance(name_result.get("ret"), list):
-                _, track_name = name_result.get("ret")[:2]
+            if name_result.get("ok"):
+                ret = name_result.get("ret", "")
+                track_name = ret[1] if isinstance(ret, list) and len(ret) >= 2 else str(ret)
                 return f"Send {send_index} goes to: {track_name}"
-            else:
-                return f"Send {send_index} has destination track"
-        else:
-            return f"Send {send_index} has no destination"
+            return f"Send {send_index} has destination track"
+        return f"Send {send_index} has no destination"
     else:
         raise Exception(f"Failed to get send destination: {result.get('error', 'Unknown error')}")
 
@@ -362,21 +353,19 @@ async def get_receive_source_track(dst_track_index: int, receive_index: int) -> 
     
     track_handle = track_result.get("ret")
     
-    # Get source track via P_SRCTRACK parameter
-    result = await bridge.call_lua("GetTrackSendInfo_Value", [track_handle, 1, receive_index, "P_SRCTRACK"])
+    # Get source track via P_SRCTRACK parameter (REAPER API uses category -1 for receives)
+    result = await bridge.call_lua("GetTrackSendInfo_Value", [track_handle, -1, receive_index, "P_SRCTRACK"])
     
     if result.get("ok"):
         src_track = result.get("ret")
         if src_track:
-            # Get source track name
             name_result = await bridge.call_lua("GetTrackName", [src_track])
-            if name_result.get("ok") and isinstance(name_result.get("ret"), list):
-                _, track_name = name_result.get("ret")[:2]
+            if name_result.get("ok"):
+                ret = name_result.get("ret", "")
+                track_name = ret[1] if isinstance(ret, list) and len(ret) >= 2 else str(ret)
                 return f"Receive {receive_index} comes from: {track_name}"
-            else:
-                return f"Receive {receive_index} has source track"
-        else:
-            return f"Receive {receive_index} has no source"
+            return f"Receive {receive_index} has source track"
+        return f"Receive {receive_index} has no source"
     else:
         raise Exception(f"Failed to get receive source: {result.get('error', 'Unknown error')}")
 
@@ -537,17 +526,14 @@ async def get_track_ui_vol_pan(track_index: int) -> str:
 
 async def set_track_ui_volume(track_index: int, volume: float, relative: bool = False) -> str:
     """Set track UI volume"""
-    # Get track
     track_result = await bridge.call_lua("GetTrack", [0, track_index])
     if not track_result.get("ok") or not track_result.get("ret"):
         raise Exception(f"Failed to find track at index {track_index}")
-    
+
     track_handle = track_result.get("ret")
-    
-    # Set UI volume
-    gang = 1 if relative else 0
-    result = await bridge.call_lua("SetTrackUIVolume", [track_handle, volume, gang, True])
-    
+    # REAPER Lua signature: SetTrackUIVolume(track, volume, relative, done, igngroupflags)
+    result = await bridge.call_lua("SetTrackUIVolume", [track_handle, volume, relative, False, 0])
+
     if result.get("ok"):
         mode = "relative" if relative else "absolute"
         return f"Set track UI volume to {volume:.3f} ({mode})"
@@ -557,17 +543,14 @@ async def set_track_ui_volume(track_index: int, volume: float, relative: bool = 
 
 async def set_track_ui_pan(track_index: int, pan: float, relative: bool = False) -> str:
     """Set track UI pan"""
-    # Get track
     track_result = await bridge.call_lua("GetTrack", [0, track_index])
     if not track_result.get("ok") or not track_result.get("ret"):
         raise Exception(f"Failed to find track at index {track_index}")
-    
+
     track_handle = track_result.get("ret")
-    
-    # Set UI pan
-    gang = 1 if relative else 0
-    result = await bridge.call_lua("SetTrackUIPan", [track_handle, pan, gang, True])
-    
+    # REAPER Lua signature: SetTrackUIPan(track, pan, relative, done, igngroupflags)
+    result = await bridge.call_lua("SetTrackUIPan", [track_handle, pan, relative, False, 0])
+
     if result.get("ok"):
         mode = "relative" if relative else "absolute"
         return f"Set track UI pan to {pan:.3f} ({mode})"

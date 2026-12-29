@@ -265,7 +265,7 @@ class TestDSLProjectOperations:
         
         # Save project
         result = await call_dsl_tool(reaper_mcp_client, "dsl_save", {})
-        assert "Project saved" in result
+        assert "saved project" in result.lower()
         
         # Save as (note: implementation may be limited)
         result = await call_dsl_tool(reaper_mcp_client, "dsl_save", {
@@ -440,7 +440,7 @@ class TestDSLCompleteWorkflow:
         
         # Save the project
         result = await call_dsl_tool(reaper_mcp_client, "dsl_save", {})
-        assert "Project saved" in result
+        assert "saved project" in result.lower()
         
         # Verify the structure
         tracks = await call_dsl_tool(reaper_mcp_client, "dsl_list_tracks", {})

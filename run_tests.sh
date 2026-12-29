@@ -1,22 +1,18 @@
-#!/usr/bin/env bash
-set -e
+#!/bin/bash
+set -euo pipefail
 
-echo "🧪 Running REAPER MCP Tests"
-echo "=========================="
-echo ""
-echo "⚠️  IMPORTANT: Before running tests, ensure:"
-echo "1. REAPER is running"
-echo "2. The file-based bridge (lua/mcp_bridge_file_v2.lua) is loaded and running in REAPER"
-echo ""
-echo "If you see 'Connection closed' errors, the bridge is not running in REAPER."
-echo ""
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$REPO_ROOT"
 
-# Activate virtual environment
-source venv/bin/activate
+if [ ! -x ".venv/bin/pytest" ]; then
+    echo "Missing .venv/bin/pytest. Run: uv pip install --python .venv/bin/python -e '.[dev]'" >&2
+    exit 1
+fi
 
-# Use file-based bridge by default
-export USE_FILE_BRIDGE=true
+echo "Running Lua single-instance unit tests..."
+if command -v lua >/dev/null 2>&1; then
+    lua tests/lua/bridge_single_instance.lua
+fi
 
-# Run tests
-echo "Running tests with file-based bridge..."
-pytest tests/ -v "$@"
+echo "Running pytest suite..."
+exec .venv/bin/pytest tests/ -v "$@"

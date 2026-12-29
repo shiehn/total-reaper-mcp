@@ -844,11 +844,12 @@ async def get_media_item_take_track(item_index: int) -> str:
 
 async def get_track_peak(track_index: int, channel: int = 0) -> str:
     """Get the current peak level of a track"""
+    import math
     result = await bridge.call_lua("Track_GetPeakInfo", [track_index, channel])
     
     if result.get("ok"):
-        peak_value = result.get("result", 0.0)
-        peak_db = 20 * (peak_value / 0.0000000298023223876953125) if peak_value > 0 else -150.0
+        peak_value = float(result.get("ret", result.get("result", 0.0)) or 0.0)
+        peak_db = 20.0 * math.log10(peak_value) if peak_value > 1e-10 else -150.0
         return f"Track {track_index} peak (channel {channel}): {peak_db:.2f} dB ({peak_value:.6f})"
     else:
         raise Exception(f"Failed to get track peak: {result.get('error', 'Unknown error')}")
@@ -856,15 +857,15 @@ async def get_track_peak(track_index: int, channel: int = 0) -> str:
 
 async def get_track_peak_info(track_index: int) -> str:
     """Get detailed peak information for a track"""
-    result = await bridge.call_lua("Track_GetPeakHoldDB", [track_index])
+    result_l = await bridge.call_lua("Track_GetPeakHoldDB", [track_index, 0, False])
+    result_r = await bridge.call_lua("Track_GetPeakHoldDB", [track_index, 1, False])
     
-    if result.get("ok"):
-        peak_data = result.get("result", {})
-        left_peak = peak_data.get("left", -150.0)
-        right_peak = peak_data.get("right", -150.0)
+    if result_l.get("ok") and result_r.get("ok"):
+        left_peak = float(result_l.get("ret", -150.0) or -150.0)
+        right_peak = float(result_r.get("ret", -150.0) or -150.0)
         return f"Track {track_index} peak info - Left: {left_peak:.2f} dB, Right: {right_peak:.2f} dB"
     else:
-        raise Exception(f"Failed to get track peak info: {result.get('error', 'Unknown error')}")
+        raise Exception(f"Failed to get track peak info: {result_l.get('error', 'Unknown error')}")
 
 
 # ============================================================================

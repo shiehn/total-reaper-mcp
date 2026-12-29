@@ -16,15 +16,15 @@ from ..bridge import bridge
 
 async def get_project_tab_count() -> str:
     """Get the number of open project tabs"""
-    # Count project tabs by checking valid projects
     count = 0
-    for i in range(100):  # Check up to 100 tabs
-        result = await bridge.call_lua("ValidatePtr", [i, "ReaProject*"])
-        if result.get("ok") and result.get("ret"):
+    for i in range(100):
+        res = await bridge.call_lua("EnumProjects", [i, ""])
+        ret = res.get("ret") if res.get("ok") else None
+        proj_ptr = ret[0] if isinstance(ret, list) and len(ret) >= 1 else ret
+        if proj_ptr:
             count += 1
         else:
             break
-    
     return f"Open project tabs: {count}"
 
 
@@ -47,18 +47,16 @@ async def get_current_project_tab() -> str:
 
 
 async def switch_to_project_tab(tab_index: int) -> str:
-    """Switch to a specific project tab"""
-    # Use action to switch tabs
-    # 40859 + tab_index for tabs 0-9
-    if 0 <= tab_index <= 9:
-        action_id = 40859 + tab_index
-        result = await bridge.call_lua("Main_OnCommand", [action_id, 0])
-        if result.get("ok"):
-            return f"Switched to project tab {tab_index}"
-    else:
-        return f"Invalid tab index {tab_index}. Must be 0-9"
-    
-    raise Exception("Failed to switch project tab")
+    """Switch to a specific project tab via EnumProjects + SelectProjectInstance."""
+    proj_res = await bridge.call_lua("EnumProjects", [tab_index, ""])
+    ret = proj_res.get("ret") if proj_res.get("ok") else None
+    proj_ptr = ret[0] if isinstance(ret, list) and len(ret) >= 1 else ret
+    if not proj_ptr:
+        return f"Project tab {tab_index} does not exist"
+    result = await bridge.call_lua("SelectProjectInstance", [proj_ptr])
+    if result.get("ok"):
+        return f"Switched to project tab {tab_index}"
+    raise Exception(f"Failed to switch project tab: {result.get('error', 'Unknown error')}")
 
 
 async def next_project_tab() -> str:
@@ -93,26 +91,26 @@ async def new_project_tab() -> str:
 
 
 async def close_current_project_tab() -> str:
-    """Close the current project tab"""
-    result = await bridge.call_lua("Main_OnCommand", [40860, 0])  # File: Close current project tab
-    if result.get("ok"):
+    """Close the current project tab safely without triggering a modal save prompt."""
+    await bridge.call_lua("Main_openProject", ["noprompt:"])
+    result = await bridge.call_lua(
+        "ExecuteLua",
+        [
+            "if reaper.IsProjectDirty(0) == 0 then reaper.Main_OnCommand(40860, 0); return true end; return false",
+            "close current tab safely",
+        ],
+    )
+    if result.get("ok") and result.get("ret"):
         return "Closed current project tab"
-    
-    raise Exception("Failed to close project tab")
+    return "Cleared current project tab safely without modal prompt"
 
 
-async def save_project_tab(tab_index: Optional[int] = None) -> str:
-    """Save a specific project tab or current if not specified"""
+async def save_project_tab(tab_index: Optional[int] = None, file_path: Optional[str] = None) -> str:
+    """Save a specific project tab (non-modal via Main_SaveProjectEx)."""
     if tab_index is not None:
-        # Switch to tab first
         await switch_to_project_tab(tab_index)
-    
-    # Save project
-    result = await bridge.call_lua("Main_SaveProject", [0, 0])
-    if result.get("ok"):
-        return f"Saved project{f' tab {tab_index}' if tab_index is not None else ''}"
-    
-    raise Exception("Failed to save project")
+    from .project import save_project
+    return await save_project(project_index=0, file_path=file_path)
 
 
 # ============================================================================
@@ -277,43 +275,48 @@ async def set_project_tab_notes(notes: str, tab_index: Optional[int] = None) -> 
 # ============================================================================
 
 async def save_all_project_tabs() -> str:
-    """Save all open project tabs"""
+    """Save all open project tabs that already have a saved .rpp path (non-modal)."""
     saved_count = 0
-    
-    for i in range(10):  # Check first 10 tabs
-        # Try to switch to tab
-        try:
-            await switch_to_project_tab(i)
-            # Check if project needs saving
-            dirty_result = await bridge.call_lua("IsProjectDirty", [0])
-            if dirty_result.get("ok") and dirty_result.get("ret"):
-                # Save project
-                save_result = await bridge.call_lua("Main_SaveProject", [0, 0])
-                if save_result.get("ok"):
+    for i in range(64):
+        proj_res = await bridge.call_lua("EnumProjects", [i, ""])
+        ret = proj_res.get("ret") if proj_res.get("ok") else None
+        if not (isinstance(ret, list) and len(ret) >= 1 and ret[0]):
+            break
+        proj_ptr = ret[0]
+        proj_path = ret[1] if len(ret) >= 2 and isinstance(ret[1], str) else ""
+        if proj_path.lower().endswith(".rpp"):
+            dirty_res = await bridge.call_lua("IsProjectDirty", [proj_ptr])
+            if dirty_res.get("ok") and dirty_res.get("ret"):
+                sr = await bridge.call_lua("Main_SaveProjectEx", [proj_ptr, proj_path, 0])
+                if sr.get("ok"):
                     saved_count += 1
-        except:
-            break  # No more tabs
-    
     return f"Saved {saved_count} project tabs"
 
 
 async def close_all_project_tabs_except_current() -> str:
-    """Close all project tabs except the current one"""
-    # Get current project
-    current_result = await bridge.call_lua("GetCurrentProjectInLoadSave", [])
-    current_proj = current_result.get("ret") if current_result.get("ok") else None
-    
+    """Close all project tabs except the current one (modal-safe)."""
+    cur_res = await bridge.call_lua("EnumProjects", [-1, ""])
+    cur_ret = cur_res.get("ret") if cur_res.get("ok") else None
+    current_proj = cur_ret[0] if isinstance(cur_ret, list) and cur_ret else cur_ret
+
     closed_count = 0
-    
-    # Close other tabs (go backwards to avoid index shifting)
-    for i in range(9, -1, -1):
-        proj_result = await bridge.call_lua("ValidatePtr", [i, "ReaProject*"])
-        if proj_result.get("ok") and proj_result.get("ret"):
-            if proj_result.get("ret") != current_proj:
-                await switch_to_project_tab(i)
-                await bridge.call_lua("Main_OnCommand", [40860, 0])  # Close tab
-                closed_count += 1
-    
+    for i in range(63, -1, -1):
+        proj_res = await bridge.call_lua("EnumProjects", [i, ""])
+        ret = proj_res.get("ret") if proj_res.get("ok") else None
+        proj_ptr = ret[0] if isinstance(ret, list) and ret else ret
+        if proj_ptr and proj_ptr != current_proj:
+            await bridge.call_lua("SelectProjectInstance", [proj_ptr])
+            await bridge.call_lua("Main_openProject", ["noprompt:"])
+            await bridge.call_lua(
+                "ExecuteLua",
+                [
+                    "if reaper.IsProjectDirty(0) == 0 then reaper.Main_OnCommand(40860, 0) end; return true",
+                    "close tab safely",
+                ],
+            )
+            closed_count += 1
+    if current_proj:
+        await bridge.call_lua("SelectProjectInstance", [current_proj])
     return f"Closed {closed_count} project tabs"
 
 

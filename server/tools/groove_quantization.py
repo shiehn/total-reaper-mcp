@@ -658,14 +658,7 @@ def detect_tempo_from_selection() -> Dict[str, Any]:
 
 def register_groove_quantization_tools(mcp):
     """Register groove and quantization tools with MCP server."""
-    from functools import wraps
-    
-    # Helper to wrap sync functions for async
-    def async_wrapper(func):
-        @wraps(func)
-        async def wrapper(**kwargs):
-            return func(**kwargs)
-        return wrapper
+    from .bridge_sync import wrap_sync_tool as async_wrapper
     
     # Register all groove/quantization tools
     tool_functions = [

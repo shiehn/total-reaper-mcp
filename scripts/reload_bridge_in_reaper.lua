@@ -1,13 +1,8 @@
--- Script to reload the MCP bridge in REAPER
--- This can be run from REAPER's action list to reload the bridge
+-- Script to hot-reload the MCP bridge in REAPER.
+-- Run via a separate loader/action (not by re-launching mcp_bridge_file_v2.lua directly,
+-- which REAPER terminates as a duplicate running ReaScript instead of restarting).
 
--- First, show a message
-reaper.ShowConsoleMsg("Reloading MCP Bridge...\n")
-
--- Path to the bridge script
 local bridge_path = reaper.GetResourcePath() .. "/Scripts/mcp_bridge_file_v2.lua"
-
--- Check if file exists
 local file = io.open(bridge_path, "r")
 if not file then
     reaper.ShowConsoleMsg("Error: Bridge file not found at " .. bridge_path .. "\n")
@@ -15,11 +10,10 @@ if not file then
 end
 file:close()
 
--- Load and run the bridge
+reaper.SetExtState("mcp_bridge", "reload_requested", "1", false)
 local ok, err = pcall(dofile, bridge_path)
 if ok then
-    reaper.ShowConsoleMsg("MCP Bridge reloaded successfully!\n")
-    reaper.ShowConsoleMsg("The bridge should now include DSL functions.\n")
+    reaper.ShowConsoleMsg("MCP Bridge hot-reloaded successfully!\n")
 else
-    reaper.ShowConsoleMsg("Error loading bridge: " .. tostring(err) .. "\n")
+    reaper.ShowConsoleMsg("Error reloading bridge: " .. tostring(err) .. "\n")
 end

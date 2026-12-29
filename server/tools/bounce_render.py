@@ -770,14 +770,7 @@ def apply_render_settings(settings: Dict[str, Any]) -> None:
 
 def register_bounce_render_tools(mcp):
     """Register bounce and render tools with MCP server."""
-    from functools import wraps
-    
-    # Helper to wrap sync functions for async
-    def async_wrapper(func):
-        @wraps(func)
-        async def wrapper(**kwargs):
-            return func(**kwargs)
-        return wrapper
+    from .bridge_sync import wrap_sync_tool as async_wrapper
     
     # Register all bounce/render tools
     tool_functions = [

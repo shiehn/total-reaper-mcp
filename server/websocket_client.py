@@ -204,11 +204,11 @@ class MCPWebSocketClient:
                     "connection_attempts": self.connection_attempts
                 }
                 
-                # Try a simple REAPER command to verify bridge is working
+                # Try a simple bridge ping to verify REAPER is reachable
                 try:
-                    # This will test the bridge connection
-                    result = await self.command_handler("CountTracks", {})
-                    health_info["reaper_connected"] = True
+                    from .bridge import bridge
+                    result = await bridge.call_lua("__bridge_ping", [], timeout=3.0)
+                    health_info["reaper_connected"] = bool(result.get("ok", False))
                     health_info["reaper_test_result"] = result
                 except Exception as e:
                     health_info["reaper_connected"] = False
@@ -224,32 +224,32 @@ class MCPWebSocketClient:
 
 
 # Integration with MCP server
-async def create_relay_client(mcp_server_instance) -> MCPWebSocketClient:
-    """Create and configure relay client for MCP server"""
-    
-    # Get configuration from environment
-    relay_url = os.environ.get("MCP_RELAY_URL", "ws://localhost:8765/mcp")
-    auth_token = os.environ.get("MCP_AUTH_TOKEN", "")
-    
+async def create_relay_client(
+    relay_url: Optional[str] = None,
+    auth_token: Optional[str] = None,
+    mcp_server_instance=None,
+) -> Optional[MCPWebSocketClient]:
+    """Create and configure relay client for MCP server.
+
+    Supports both ``create_relay_client(url, token, mcp)`` and legacy
+    single-arg ``create_relay_client(mcp)``.
+    """
+    if mcp_server_instance is None and relay_url is not None and not isinstance(relay_url, str):
+        mcp_server_instance = relay_url
+        relay_url = None
+
+    relay_url = relay_url or os.environ.get("MCP_RELAY_URL", "ws://localhost:8765/mcp")
+    auth_token = auth_token or os.environ.get("MCP_AUTH_TOKEN", "")
+
     if not auth_token:
         logger.warning("No MCP_AUTH_TOKEN set - relay connection disabled")
         return None
-        
-    # Create command handler that bridges to MCP
+
     async def handle_command(method: str, params: Dict[str, Any]) -> Any:
-        # This will call the appropriate MCP tool
-        tool_func = mcp_server_instance.get_tool(method)
-        if not tool_func:
-            raise Exception(f"Unknown method: {method}")
-            
-        # Execute the tool
-        result = await tool_func(**params)
-        return result
-        
-    # Create client
+        if mcp_server_instance is None:
+            raise RuntimeError("MCP server instance not configured")
+        return await mcp_server_instance.call_tool(method, params or {})
+
     client = MCPWebSocketClient(relay_url, auth_token, handle_command)
-    
-    # Start connection in background
     asyncio.create_task(client.connect())
-    
     return client

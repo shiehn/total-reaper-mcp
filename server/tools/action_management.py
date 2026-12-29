@@ -99,17 +99,8 @@ async def delete_action_shortcut(section: int, command_id: int, shortcut_index: 
 
 
 async def do_action_shortcut_dialog(hwnd: int, section: int, command_id: int, shortcut_index: int) -> str:
-    """Open the action shortcut dialog for a specific action"""
-    result = await bridge.call_lua("DoActionShortcutDialog", [hwnd, section, command_id, shortcut_index])
-    
-    if result.get("ok"):
-        success = result.get("ret", False)
-        if success:
-            return f"Opened shortcut dialog for action {command_id}"
-        else:
-            return f"Failed to open shortcut dialog for action {command_id}"
-    else:
-        raise Exception("Failed to open action shortcut dialog")
+    """Modal shortcut dialog is disabled to avoid blocking the IPC bridge."""
+    return f"Modal shortcut dialog skipped for action {command_id} (would hang IPC bridge)"
 
 
 # ============================================================================

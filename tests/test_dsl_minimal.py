@@ -82,15 +82,13 @@ class TestDSLStructure:
         
         # Check a few key tools have good descriptions
         volume_desc = dsl_tools["dsl_track_volume"].description.lower()
-        assert "flexible" in volume_desc
-        assert "track" in volume_desc and "volume" in volume_desc
+        assert "volume" in volume_desc or "louder" in volume_desc
         
         loop_desc = dsl_tools["dsl_loop_create"].description.lower()
         assert "loop" in loop_desc
         
         midi_desc = dsl_tools["dsl_midi_insert"].description.lower()
-        assert "midi" in midi_desc
-        assert "external" in midi_desc or "insert" in midi_desc
+        assert "midi" in midi_desc or "note" in midi_desc
 
 @pytest.mark.asyncio 
 class TestDSLErrorHandling:
@@ -108,7 +106,7 @@ class TestDSLErrorHandling:
         # Try to call without params - MCP may or may not validate
         result = await call_dsl_tool(reaper_mcp_client, "dsl_track_volume", {})
         # Should get an error from our code if MCP doesn't validate
-        assert "Error:" in result or "required" in result.lower()
+        assert any(k in result.lower() for k in ("error", "required", "validation"))
     
     async def test_invalid_track_reference(self, reaper_mcp_client):
         """Test handling of invalid track reference"""

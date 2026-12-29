@@ -1,12 +1,17 @@
 [project]
 name = "reaper-mcp-server"
-version = "0.1.0"
+version = "0.2.0"
 description = "MCP Server for REAPER DAW"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 dependencies = [
     "mcp>=1.1.2,<2",  # 2.x renamed FastMCP; server.app is v1 code
-    "uvicorn[standard]>=0.32.1",
     "websockets>=12.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
 ]
 
 [project.scripts]
@@ -19,9 +24,14 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["server"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"lua/mcp_bridge.lua" = "server/_assets/mcp_bridge.lua"
+"scripts/startup/__startup.lua" = "server/_assets/__startup.lua"
+
 [tool.hatch.metadata]
 allow-direct-references = true
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
-asyncio_default_fixture_loop_scope = "function"
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"

@@ -14,15 +14,15 @@ from ..bridge import bridge
 
 async def get_project_name(project_index: int = 0) -> str:
     """Get the current project name"""
-    result = await bridge.call_lua("GetProjectName", [project_index, "", 512])
+    result = await bridge.call_lua("GetProjectName", [project_index, ""])
     
     if result.get("ok"):
-        ret = result.get("ret", [])
-        if isinstance(ret, list) and len(ret) > 0:
-            project_name = ret[0] if len(ret) > 0 else "Untitled"
-            return f"Project name: {project_name}"
+        ret = result.get("ret", "")
+        if isinstance(ret, list):
+            project_name = ret[0] if ret else ""
         else:
-            return "Project name: Untitled"
+            project_name = ret or ""
+        return f"Project name: {project_name or 'Untitled'}"
     else:
         raise Exception(f"Failed to get project name: {result.get('error', 'Unknown error')}")
 
@@ -38,21 +38,45 @@ async def get_project_path(project_index: int = 0) -> str:
         raise Exception(f"Failed to get project path: {result.get('error', 'Unknown error')}")
 
 
-async def save_project(project_index: int = 0, force_save_as: bool = False) -> str:
-    """Save the current project"""
-    result = await bridge.call_lua("Main_SaveProject", [project_index, force_save_as])
-    
+async def save_project(
+    project_index: int = 0,
+    force_save_as: bool = False,
+    file_path: Optional[str] = None,
+    filename: Optional[str] = None,
+) -> str:
+    """Save the current project without opening a blocking Save As modal dialog."""
+    import os
+    proj_dir = os.environ.get("REAPER_MCP_PROJECT_DIR", os.path.expanduser("~/Music/REAPER Projects"))
+    target = file_path or filename
+    if target and not os.path.isabs(target):
+        os.makedirs(proj_dir, exist_ok=True)
+        target = os.path.join(proj_dir, target)
+    if not target and not force_save_as:
+        cur = await bridge.call_lua("EnumProjects", [-1, ""])
+        cur_ret = cur.get("ret") if cur.get("ok") else None
+        if isinstance(cur_ret, list) and len(cur_ret) >= 2 and isinstance(cur_ret[1], str) and cur_ret[1].lower().endswith(".rpp"):
+            target = cur_ret[1]
+    if not target:
+        os.makedirs(proj_dir, exist_ok=True)
+        target = os.path.join(proj_dir, "Untitled.rpp")
+    elif not target.lower().endswith(".rpp"):
+        target += ".rpp"
+    parent = os.path.dirname(target)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+    result = await bridge.call_lua("Main_SaveProjectEx", [project_index, target, 0])
     if result.get("ok"):
-        return "Project saved successfully"
-    else:
-        raise Exception(f"Failed to save project: {result.get('error', 'Unknown error')}")
+        return f"Project saved successfully to {target}"
+    raise Exception(f"Failed to save project: {result.get('error', 'Unknown error')}")
 
 
-async def open_project(filename: str, in_new_tab: bool = False) -> str:
-    """Open a REAPER project file"""
-    # 0 = current tab, 1 = new tab
-    mode = 1 if in_new_tab else 0
-    result = await bridge.call_lua("Main_openProject", [filename])
+async def open_project(filename: str, in_new_tab: bool = False, noprompt: bool = True) -> str:
+    """Open a REAPER project file (uses noprompt: by default to avoid modal save dialogs)."""
+    if in_new_tab:
+        await bridge.call_lua("Main_OnCommand", [41929, 0])  # New project tab (ignore default template)
+    target = f"noprompt:{filename}" if (noprompt and not filename.startswith("noprompt:")) else filename
+    result = await bridge.call_lua("Main_openProject", [target])
     
     if result.get("ok"):
         return f"Opened project: {filename}"
@@ -60,11 +84,12 @@ async def open_project(filename: str, in_new_tab: bool = False) -> str:
         raise Exception(f"Failed to open project: {result.get('error', 'Unknown error')}")
 
 
-async def close_project(save_prompt: bool = True) -> str:
-    """Close the current project"""
-    # Use the close project action
-    result = await bridge.call_lua("Main_OnCommand", [40860, 0])  # File: Close project
-    
+async def close_project(save_prompt: bool = False) -> str:
+    """Close the current project safely without blocking on a modal dialog."""
+    if save_prompt:
+        await save_project()
+    # Open a fresh empty project without prompting to discard unsaved changes
+    result = await bridge.call_lua("Main_openProject", ["noprompt:"])
     if result.get("ok"):
         return "Project closed"
     else:
@@ -87,43 +112,35 @@ async def mark_project_dirty(project_index: int = 0) -> str:
 
 async def enum_projects() -> str:
     """Get information about all open projects"""
-    result = await bridge.call_lua("EnumProjects", [])
-    
-    if result.get("ok"):
-        projects = []
-        index = 0
-        
-        # Get all open projects
-        while True:
-            proj_result = await bridge.call_lua("EnumProjects", [index])
-            if not proj_result.get("ok") or not proj_result.get("ret"):
-                break
-                
-            # Get project name
-            name_result = await bridge.call_lua("GetProjectName", [index, "", 512])
-            if name_result.get("ok"):
-                ret = name_result.get("ret", [])
-                if isinstance(ret, list) and len(ret) > 0:
-                    project_name = ret[0]
-                else:
-                    project_name = "Untitled"
-            else:
-                project_name = "Unknown"
-                
-            projects.append(f"{index}: {project_name}")
-            index += 1
-        
-        if projects:
-            return f"Open projects:\n" + "\n".join(projects)
-        else:
-            return "No projects open"
-    else:
-        raise Exception(f"Failed to enumerate projects: {result.get('error', 'Unknown error')}")
+    projects = []
+    index = 0
+    while True:
+        proj_result = await bridge.call_lua("EnumProjects", [index, ""])
+        if not proj_result.get("ok"):
+            break
+        ret = proj_result.get("ret")
+        proj_ptr = ret[0] if isinstance(ret, list) and len(ret) >= 1 else ret
+        if not proj_ptr:
+            break
+        proj_path = ret[1] if isinstance(ret, list) and len(ret) >= 2 and isinstance(ret[1], str) else ""
+        import os
+        project_name = os.path.basename(proj_path) if proj_path else "Untitled"
+        projects.append(f"{index}: {project_name}")
+        index += 1
+
+    if projects:
+        return "Open projects:\n" + "\n".join(projects)
+    return "No projects open"
 
 
 async def select_project_instance(project_index: int) -> str:
     """Switch to a specific project by index"""
-    result = await bridge.call_lua("SelectProjectInstance", [project_index])
+    proj_res = await bridge.call_lua("EnumProjects", [project_index, ""])
+    ret = proj_res.get("ret") if proj_res.get("ok") else None
+    proj_ptr = ret[0] if isinstance(ret, list) and len(ret) >= 1 else ret
+    if not proj_ptr:
+        raise Exception(f"Project index {project_index} not found")
+    result = await bridge.call_lua("SelectProjectInstance", [proj_ptr])
     
     if result.get("ok"):
         return f"Switched to project {project_index}"
@@ -210,19 +227,20 @@ async def set_project_tempo(tempo: float, position: Optional[float] = None) -> s
 
 async def get_project_time_signature() -> str:
     """Get the current project time signature"""
-    # Get time signature at edit cursor
     cursor_result = await bridge.call_lua("GetCursorPosition", [])
     if not cursor_result.get("ok"):
         raise Exception("Failed to get cursor position")
     
     position = cursor_result.get("ret", 0.0)
-    
     result = await bridge.call_lua("TimeMap_GetTimeSigAtTime", [0, position])
     
     if result.get("ok"):
-        # Result should contain numerator and denominator
-        tsig_num = result.get("tsig_num", 4)
-        tsig_denom = result.get("tsig_denom", 4)
+        ret = result.get("ret")
+        if isinstance(ret, list) and len(ret) >= 2:
+            tsig_num, tsig_denom = int(ret[0]), int(ret[1])
+        else:
+            tsig_num = int(result.get("tsig_num", 4))
+            tsig_denom = int(result.get("tsig_denom", 4))
         return f"Time signature: {tsig_num}/{tsig_denom}"
     else:
         raise Exception(f"Failed to get time signature: {result.get('error', 'Unknown error')}")
@@ -245,29 +263,21 @@ async def set_project_time_signature(numerator: int, denominator: int, position:
 
 async def get_project_sample_rate() -> str:
     """Get the project sample rate"""
-    result = await bridge.call_lua("GetSetProjectInfo_String", [0, "RENDER_SRATE", "", False])
+    result = await bridge.call_lua("GetSetProjectInfo", [0, "PROJECT_SRATE", 0, False])
     
     if result.get("ok"):
-        # Parse sample rate from string
-        srate_str = result.get("ret", "48000")
-        try:
-            # Extract numeric part
-            srate = float(srate_str.split()[0]) if srate_str else 48000
-            
-            # If it's a whole number, format without decimals
-            if srate.is_integer():
-                return f"Project sample rate: {int(srate)} Hz"
-            else:
-                return f"Project sample rate: {srate} Hz"
-        except:
-            return f"Project sample rate: {srate_str}"
+        srate = float(result.get("ret", 48000) or 48000)
+        if srate.is_integer():
+            return f"Project sample rate: {int(srate)} Hz"
+        return f"Project sample rate: {srate} Hz"
     else:
         raise Exception(f"Failed to get sample rate: {result.get('error', 'Unknown error')}")
 
 
 async def set_project_sample_rate(sample_rate: int) -> str:
     """Set the project sample rate"""
-    result = await bridge.call_lua("GetSetProjectInfo_String", [0, "RENDER_SRATE", str(sample_rate), True])
+    await bridge.call_lua("GetSetProjectInfo", [0, "PROJECT_SRATE_USE", 1, True])
+    result = await bridge.call_lua("GetSetProjectInfo", [0, "PROJECT_SRATE", float(sample_rate), True])
     
     if result.get("ok"):
         return f"Set project sample rate to {sample_rate} Hz"
@@ -284,10 +294,13 @@ async def get_project_grid_division() -> str:
     result = await bridge.call_lua("GetSetProjectGrid", [0, False, 0, 0, 0])
     
     if result.get("ok"):
-        # Result contains division and swing info
-        division = result.get("division", 0.25)
-        swing = result.get("swing", 0.0)
-        swing_amt = result.get("swing_amt", 1.0)
+        ret = result.get("ret")
+        if isinstance(ret, list) and len(ret) >= 4:
+            division, swing, swing_amt = float(ret[1]), float(ret[2]), float(ret[3])
+        else:
+            division = float(result.get("division", 0.25))
+            swing = float(result.get("swing", 0.0))
+            swing_amt = float(result.get("swing_amt", 1.0))
         
         # Convert division to musical notation
         divisions = {

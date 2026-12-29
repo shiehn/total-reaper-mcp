@@ -350,17 +350,8 @@ async def time_map_get_metronome_pattern(time: float) -> str:
 
 
 async def edit_tempo_time_sig_marker(marker_index: int) -> str:
-    """Open edit dialog for tempo/time signature marker"""
-    result = await bridge.call_lua("EditTempoTimeSigMarker", [0, marker_index])
-    
-    if result.get("ok"):
-        success = result.get("ret", False)
-        if success:
-            return f"Opened edit dialog for tempo marker {marker_index}"
-        else:
-            return f"Failed to open edit dialog for marker {marker_index}"
-    else:
-        raise Exception(f"Failed to edit tempo marker: {result.get('error', 'Unknown error')}")
+    """Modal tempo/time signature dialog is disabled; use set_tempo_time_sig_marker instead."""
+    return f"Modal edit dialog skipped for tempo marker {marker_index}; use set_tempo_time_sig_marker for non-interactive edits."
 
 
 # ============================================================================

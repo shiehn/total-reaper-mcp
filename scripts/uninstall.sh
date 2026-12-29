@@ -1,45 +1,24 @@
-#!/usr/bin/env bash
-set -e
+#!/bin/bash
+set -euo pipefail
 
-echo "🎹 REAPER MCP Server Uninstaller"
-echo "================================"
-
-# Remove from REAPER Scripts
-SCRIPTS_DIR="$HOME/Library/Application Support/REAPER/Scripts"
-if [ -f "$SCRIPTS_DIR/mcp_bridge.lua" ]; then
-    echo "Removing Lua bridge script..."
-    rm "$SCRIPTS_DIR/mcp_bridge.lua"
+if [[ "$(uname -s)" == "Darwin" ]]; then
+    REAPER_SCRIPTS_DIR="$HOME/Library/Application Support/REAPER/Scripts"
+else
+    REAPER_SCRIPTS_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/REAPER/Scripts"
 fi
 
-# Remove from startup script
-STARTUP_SCRIPT="$SCRIPTS_DIR/__startup.lua"
-if [ -f "$STARTUP_SCRIPT" ]; then
-    echo "Removing from startup script..."
-    # Remove the MCP bridge lines
-    sed -i '' '/-- REAPER MCP Bridge/,+1d' "$STARTUP_SCRIPT"
-    # Remove empty file if that was all it contained
-    if [ ! -s "$STARTUP_SCRIPT" ]; then
-        rm "$STARTUP_SCRIPT"
-    fi
+TARGET="$REAPER_SCRIPTS_DIR/mcp_bridge_file_v2.lua"
+if [ -f "$TARGET" ]; then
+    rm -f "$TARGET"
+    echo "Removed $TARGET"
+else
+    echo "Bridge not found at $TARGET"
 fi
 
-# Remove LaunchAgent
-PLIST_FILE="$HOME/Library/LaunchAgents/com.reaper.mcp.server.plist"
-if [ -f "$PLIST_FILE" ]; then
-    echo "Removing auto-start configuration..."
-    launchctl unload "$PLIST_FILE" 2>/dev/null || true
-    rm "$PLIST_FILE"
+STARTUP="$REAPER_SCRIPTS_DIR/__startup.lua"
+if [ -f "$STARTUP" ] && grep -q "Auto-start the total-reaper-mcp bridge" "$STARTUP"; then
+    rm -f "$STARTUP"
+    echo "Removed total-reaper-mcp auto-start hook at $STARTUP"
+elif [ -f "$STARTUP" ] && grep -q "mcp_bridge_file_v2.lua" "$STARTUP"; then
+    echo "NOTE: $STARTUP contains custom code referencing mcp_bridge_file_v2.lua — remove that line manually."
 fi
-
-# Remove desktop shortcut
-if [ -f "$HOME/Desktop/REAPER MCP Server.command" ]; then
-    echo "Removing desktop shortcut..."
-    rm "$HOME/Desktop/REAPER MCP Server.command"
-fi
-
-echo ""
-echo "✅ REAPER MCP Server uninstalled"
-echo ""
-echo "Note: The project files and virtual environment remain in:"
-echo "  $(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-echo "You can delete this directory manually if desired."

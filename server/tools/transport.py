@@ -66,7 +66,7 @@ async def get_play_state() -> str:
             5: "record paused"
         }.get(state, f"unknown ({state})")
         
-        return f"playback state: {state}"
+        return f"playback state: {state_text} ({state})"
     else:
         raise Exception(f"Failed to get play state: {result.get('error', 'Unknown error')}")
 

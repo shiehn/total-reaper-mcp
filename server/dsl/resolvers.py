@@ -173,15 +173,31 @@ async def resolve_track(bridge, selector: Union[str, int, Dict[str, Any]]) -> Tr
         # Try as name/role
         selector = {"name": selector}
     
-    # Build candidate list
-    track_count = await _get_track_count(bridge)
+    # Fetch ALL tracks in ONE single IPC call (instead of 1 + N sequential calls!)
+    all_res = await bridge.call_lua("GetAllTracksInfo", [])
+    raw_tracks = all_res.get("tracks", []) if all_res.get("ok") else []
     candidates = []
-    
-    for i in range(track_count):
-        track_info = await _get_track_info(bridge, i)
-        if not track_info:
+
+    for info in raw_tracks:
+        if not isinstance(info, dict):
             continue
-            
+        idx = info.get("index", 0)
+        raw_role = info.get("role")
+        if isinstance(raw_role, str) and raw_role:
+            role = raw_role.removeprefix("role:")
+        else:
+            role = parse_role_from_name(info.get("name", ""))
+        track_info = TrackRef(
+            index=idx,
+            guid=info.get("guid", ""),
+            name=info.get("name", f"Track {idx + 1}"),
+            role=role,
+            has_midi=info.get("has_midi", False),
+            has_audio=info.get("has_audio", False),
+            fx_names=info.get("fx_names", []),
+            confidence=1.0,
+        )
+
         score = _score_track(track_info, selector)
         if score > 0:
             candidates.append((track_info, score))
@@ -206,47 +222,55 @@ async def resolve_track(bridge, selector: Union[str, int, Dict[str, Any]]) -> Tr
     return best_track
 
 def _score_track(track: TrackRef, selector: Dict[str, Any]) -> float:
-    """Score how well a track matches the selector"""
-    scores = []
-    
+    """Score how well a track matches the selector (conjunctive across criteria)."""
     # Exact index match
     if 'index' in selector and track.index == selector['index']:
         return 1.0
-    
-    # Name matching
+
+    criterion_scores = []
+
+    # Name matching (matches name OR stored role)
     if 'name' in selector:
         name_score = fuzzy_match_score(selector['name'], track.name)
-        scores.append(name_score)
-        
-        # Also check against role
-        if track.role:
-            role_score = fuzzy_match_score(selector['name'], track.role)
-            scores.append(role_score * 0.8)  # Slightly lower weight for role match
-    
+        role_score = fuzzy_match_score(selector['name'], track.role) * 0.8 if track.role else 0.0
+        criterion_scores.append(max(name_score, role_score))
+
     # Role matching
-    if 'role' in selector and track.role:
-        scores.append(fuzzy_match_score(selector['role'], track.role))
-    
+    if 'role' in selector:
+        if track.role:
+            criterion_scores.append(fuzzy_match_score(selector['role'], track.role))
+        else:
+            criterion_scores.append(0.0)
+
     # FX matching
-    if 'has_fx' in selector and track.fx_names:
+    if 'has_fx' in selector:
         fx_matches = any(
-            fuzzy_match_score(selector['has_fx'], fx) > 0.7 
-            for fx in track.fx_names
+            fuzzy_match_score(selector['has_fx'], fx) > 0.7
+            for fx in (track.fx_names or [])
         )
-        scores.append(1.0 if fx_matches else 0.0)
-    
+        criterion_scores.append(1.0 if fx_matches else 0.0)
+
     # Content matching
     if 'has_midi' in selector:
-        scores.append(1.0 if track.has_midi == selector['has_midi'] else 0.0)
-    
+        criterion_scores.append(1.0 if track.has_midi == selector['has_midi'] else 0.0)
+
     if 'has_audio' in selector:
-        scores.append(1.0 if track.has_audio == selector['has_audio'] else 0.0)
-    
-    # Context boost
-    if _context.last_track and track.guid == _context.last_track.guid:
-        scores.append(0.3)  # Small boost for recently used
-    
-    return max(scores) if scores else 0.0
+        criterion_scores.append(1.0 if track.has_audio == selector['has_audio'] else 0.0)
+
+    if not criterion_scores:
+        return 0.0
+
+    # Conjunctive: every specified criterion must match (> 0)
+    if any(s <= 0.0 for s in criterion_scores):
+        return 0.0
+
+    base_score = sum(criterion_scores) / len(criterion_scores)
+
+    # Context boost ONLY as a tie-breaker on an already-matching track
+    if _context.last_track and track.guid and track.guid == _context.last_track.guid:
+        base_score = min(1.0, base_score + 0.1)
+
+    return base_score
 
 async def _get_track_count(bridge) -> int:
     """Get the number of tracks in the project"""
@@ -282,8 +306,11 @@ async def _get_track_info(bridge, index: int) -> Optional[TrackRef]:
         confidence=1.0
     )
     
-    # Try to infer role from name
-    track.role = parse_role_from_name(track.name)
+    raw_role = info.get("role")
+    if isinstance(raw_role, str) and raw_role:
+        track.role = raw_role.removeprefix("role:")
+    else:
+        track.role = parse_role_from_name(track.name)
     
     return track
 
@@ -379,9 +406,14 @@ async def _parse_time_string(bridge, time_str: str) -> TimeRef:
     # Parse time format (MM:SS or HH:MM:SS)
     time_match = re.match(r'(\d+):(\d+)(?::(\d+))?', time_str)
     if time_match:
-        mins = int(time_match.group(1))
-        secs = int(time_match.group(2))
-        hours = int(time_match.group(3) or 0)
+        if time_match.group(3) is not None:
+            hours = int(time_match.group(1))
+            mins = int(time_match.group(2))
+            secs = int(time_match.group(3))
+        else:
+            hours = 0
+            mins = int(time_match.group(1))
+            secs = int(time_match.group(2))
         total_secs = hours * 3600 + mins * 60 + secs
         return TimeRef(start=0, end=total_secs)
     
@@ -485,6 +517,10 @@ async def resolve_items(bridge, selector: Union[str, Dict[str, Any]]) -> List[It
             if _context.last_items:
                 return _context.last_items
             raise ResolverError("No previous item reference")
+        else:
+            # Allow passing a track name/reference directly (e.g., "Sub Bass")
+            track = await resolve_track(bridge, selector)
+            return await _get_track_items(bridge, track.index)
     
     if isinstance(selector, dict):
         items = []

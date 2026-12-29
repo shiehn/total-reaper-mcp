@@ -457,14 +457,7 @@ def remove_time_selection() -> Dict[str, Any]:
 
 def register_loop_management_tools(mcp):
     """Register loop management tools with MCP server."""
-    from functools import wraps
-    
-    # Helper to wrap sync functions for async
-    def async_wrapper(func):
-        @wraps(func)
-        async def wrapper(**kwargs):
-            return func(**kwargs)
-        return wrapper
+    from .bridge_sync import wrap_sync_tool as async_wrapper
     
     # Register all loop management tools
     tool_functions = [

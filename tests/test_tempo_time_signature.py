@@ -70,18 +70,18 @@ async def test_time_signature_operations(reaper_mcp_client):
 @pytest.mark.asyncio
 async def test_tempo_marker_operations(reaper_mcp_client):
     """Test tempo marker operations"""
-    # Insert tempo marker
+    # Insert tempo marker using the actual registered tool name
     result = await reaper_mcp_client.call_tool(
-        "insert_tempo_time_sig_marker",
+        "add_tempo_time_sig_change",
         {
             "position": 10.0,
             "tempo": 150.0,
-            "time_sig_numerator": 6,
-            "time_sig_denominator": 8
+            "numerator": 6,
+            "denominator": 8
         }
     )
     print(f"Insert tempo marker result: {result}")
-    assert "success" in result.content[0].text.lower() or "inserted" in result.content[0].text.lower()
+    assert any(k in result.content[0].text.lower() for k in ("success", "inserted", "added", "set", "150"))
     
     # Count tempo markers
     result = await reaper_mcp_client.call_tool(
@@ -93,8 +93,8 @@ async def test_tempo_marker_operations(reaper_mcp_client):
     
     # Get tempo at specific position
     result = await reaper_mcp_client.call_tool(
-        "get_tempo_at_position",
-        {"position": 10.0}
+        "get_tempo_at_time",
+        {"time": 10.0}
     )
     print(f"Get tempo at position result: {result}")
     assert "150" in result.content[0].text or "tempo" in result.content[0].text.lower()

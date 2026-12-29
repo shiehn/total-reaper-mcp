@@ -386,14 +386,7 @@ def parse_time_string(time_string: str) -> Dict[str, Any]:
 
 def register_tempo_time_tools(mcp):
     """Register tempo and time management tools with MCP server."""
-    from functools import wraps
-    
-    # Helper to wrap sync functions for async
-    def async_wrapper(func):
-        @wraps(func)
-        async def wrapper(**kwargs):
-            return func(**kwargs)
-        return wrapper
+    from .bridge_sync import wrap_sync_tool as async_wrapper
     
     # Register all tempo/time tools
     tool_functions = [

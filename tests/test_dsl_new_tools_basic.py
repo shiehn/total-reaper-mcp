@@ -97,9 +97,9 @@ class TestDSLNewToolsBasic:
         result = await call_dsl_tool(reaper_mcp_client, "dsl_undo", {})
         assert "Undid last action" in result
         
-        # Test save
+        # Test save (non-modal)
         result = await call_dsl_tool(reaper_mcp_client, "dsl_save", {})
-        assert "Project saved" in result
+        assert "saved project" in result.lower()
     
     async def test_edit_operations(self, reaper_mcp_client):
         """Test split, normalize, fade (with existing items)"""
@@ -180,19 +180,19 @@ class TestDSLNewToolsBasic:
         # Stop
         await call_dsl_tool(reaper_mcp_client, "dsl_stop", {})
     
-    async def test_generative_stubs(self, reaper_mcp_client):
-        """Test that generative functions return premium messages"""
-        # Test generate
-        result = await call_dsl_tool(reaper_mcp_client, "dsl_generate", {
-            "what": "drums",
-            "style": "rock"
-        })
-        assert "Premium Feature" in result
-        
-        # Test enhance
-        result = await call_dsl_tool(reaper_mcp_client, "dsl_enhance", {})
-        assert "Premium Feature" in result
-        
-        # Test continue
-        result = await call_dsl_tool(reaper_mcp_client, "dsl_continue", {})
-        assert "Premium Feature" in result
+    async def test_no_paywall_stubs_and_agentic_tools_present(self, reaper_mcp_client):
+        """Paywall stubs are removed and 2026 agentic batch tools are registered."""
+        tools = await reaper_mcp_client.list_tools()
+        names = {t.name for t in tools.tools}
+        for stub in ("dsl_generate", "dsl_enhance", "dsl_continue", "dsl_automate_section"):
+            assert stub not in names, f"Dead stub {stub} should not be exposed"
+        for tool in (
+            "get_project_snapshot",
+            "midi_write_notes",
+            "midi_read_notes",
+            "list_installed_fx",
+            "inspect_track_fx",
+            "set_track_fx_params",
+            "execute_lua",
+        ):
+            assert tool in names, f"Missing agentic tool {tool}"

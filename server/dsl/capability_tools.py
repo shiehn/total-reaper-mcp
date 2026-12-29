@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 
 # One-line descriptions shown in list_capabilities() output.
 CATEGORY_DESCRIPTIONS = {
+    "Agentic":                            "High-leverage batch tools (project snapshot, batch MIDI read/write, FX discovery/inspection, sandboxed Lua)",
     "DSL":                                "Natural language macro tools (track, MIDI, FX, transport)",
     "Core API":                           "Low-level REAPER API passthrough",
     "Tracks":                             "Track create, delete, rename, volume, pan, mute, solo",
@@ -117,7 +118,8 @@ def register_capability_tools(mcp, category_registry: dict, loaded_categories: s
             return f"Unknown category '{category}'.{hint} Call list_capabilities() to see valid names."
 
         try:
-            count = register_func(mcp)
+            from ..app import register_category_deduped
+            count = register_category_deduped(mcp, register_func)
             loaded_categories.add(category)
             logger.info(f"Dynamically loaded category '{category}': {count} tools")
             return (

@@ -102,16 +102,9 @@ async def get_cursor_context() -> str:
 
 
 async def show_message_box(message: str, title: str = "REAPER", type: int = 0) -> str:
-    """Show a message box (type: 0=OK, 1=OK/Cancel, 2=Abort/Retry/Ignore, 3=Yes/No/Cancel, 4=Yes/No, 5=Retry/Cancel)"""
-    result = await bridge.call_lua("ShowMessageBox", [message, title, type])
-    
-    if result.get("ok"):
-        button = result.get("ret", 0)
-        button_names = {1: "OK", 2: "Cancel", 3: "Abort", 4: "Retry", 5: "Ignore", 6: "Yes", 7: "No"}
-        button_name = button_names.get(button, f"Button {button}")
-        return f"Message box result: {button_name}"
-    else:
-        raise Exception("Failed to show message box")
+    """Log message to REAPER console (modal ShowMessageBox is disabled to avoid hanging the IPC bridge)."""
+    await bridge.call_lua("ShowConsoleMsg", [f"[{title}] {message}\n"])
+    return f"Logged message to REAPER console (modal dialog skipped): [{title}] {message}"
 
 
 async def dock_window_add(hwnd: str, name: str, dock_id: int = -1, allow_docker_resize: bool = True) -> str:
